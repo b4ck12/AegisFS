@@ -1,41 +1,59 @@
 # Role 5: Venus Offline Queue, Reconnect Sync & CLI Lead (14.28%)
 
-**Module Group:** A — Client (Offline Writes, Sync & CLI)  
+**Module Group:** A — Client (Offline Staging, Persistent Queue, Syncer & CLI)  
 **Branch:** `feat/p5-offline-sync`  
-**Target:** Implement persistent offline upload/edit staging (`pending/` + `local.db` `pending_ops`), the ordered reconnect sync engine with `operation_id` retries, and the Client Agent CLI + local daemon.
+**Goal:** Build `aegis-client` CLI/daemon entrypoint, persistent `pending/` + SQLite `pending_ops` offline queue surviving crashes/restarts across 300s disconnects, and the FIFO reconnect sync worker.
 
 ---
 
-## 1. Owned Files
+## 1. Exact Files Owned
 
-| File | Responsibility |
+| File | Exact Responsibilities |
 | :--- | :--- |
-| `client/main.go` | Client CLI & daemon entrypoint (`upload`, `download`, `edit`, `ls`, `status`, `sync`, `daemon`) + local UI bridge |
-| `client/offline_queue.go` | Stage offline writes into `pending/<op_id>`, persist `pending_ops` in `local.db` across app restarts, keep 1 pending op per file safely |
-| `client/syncer.go` | Reconnect sync worker: FIFO queue replay, exponential retry backoff, lock in-flight op, delete `pending/` only after Coordinator ACK, handle `CONFLICT` responses |
-| `tests/unit/offline_sync_test.go` | Unit tests for restart survival of `PENDING` ops, FIFO replay, and `CONFLICT` state handling |
+| `src/client/client_main.c` | CLI & daemon entrypoint (`upload`, `download`, `ls`, `status`, `sync`, `daemon`), init `local.db`, spawn `state_ping_thread` (P4), `state_watch_thread` (P4), `syncer_thread` (P5), `ui_http_thread` (P7) |
+| `src/client/offline_queue.c` | Stage offline uploads/edits atomically into `pending/<op_id>`, persist `pending_ops` in `local.db` (`PENDING`), keep 1 active edit safely per file without mutating `IN_FLIGHT` ops |
+| `src/client/syncer.c` | Background FIFO sync worker woken on `ONLINE`, stream queued files via `OP_UPLOAD_START` + `OP_DATA_CHUNK`, exponential backoff retry, delete `pending/` ONLY after `COMMITTED`/`DEDUP`/`CONFLICT`, pull `v2` + conflict copy on conflict |
+| `tests/unit/test_sync.c` | Unit tests for `PENDING` queue survival across DB reopen, FIFO ordering, `IN_FLIGHT` protection, and `CONFLICT` state transition |
 
 ---
 
-## 2. Safety Invariants (`AegisFS-2.docx` Section 02 & 03)
+## 2. Exact C APIs & Safety Invariants
 
-1. **Zero Data Loss on Crash/Restart:** Every offline upload/update first writes bytes atomically to `pending/<op_id>`, then inserts `(operation_id, file_name, base_version, sha256, sync_state='PENDING')` into SQLite `local.db`. Restarting the client process reloads all `PENDING` operations intact.
-2. **Never Delete Before Commit:** `pending/<op_id>` MUST NOT be deleted until Coordinator returns `OP_STATUS_COMMITTED`, `OP_STATUS_DEDUP`, or `OP_STATUS_CONFLICT`.
-3. **One Pending Edit Guard:** Do not mutate an operation currently in `IN_FLIGHT` state; coalesce or serialize subsequent offline edits cleanly.
-4. **Conflict Handling:** On `OP_STATUS_CONFLICT`, mark op `CONFLICT`, store `conflict_note` (pointing to `<name>.conflict-<client>.<ext>`), and pull the latest primary version into P4's cache.
+```c
+int queue_enqueue_upload(client_ctx_t *ctx, const char *local_src, const char *dfs_name,
+                         int64_t base_version, char op_id_out[37]);
+int queue_latest_pending_path(client_ctx_t *ctx, const char *dfs_name, char path_out[512]);
+int syncer_run_once(client_ctx_t *ctx); /* Called by syncer_thread on ONLINE or CLI `sync` */
+```
+
+### Mandatory Safety Rules (`AegisFS-2.docx`)
+1. **Persist Before Acking User:** Write `pending/<op_id>` -> `fsync()` -> compute SHA-256 -> `INSERT INTO pending_ops ... sync_state='PENDING'`. Restarting `aegis-client` while offline reloads all `PENDING` rows intact.
+2. **Never Delete Before Commit:** Delete `pending/<op_id>` ONLY after Coordinator returns `OP_STATUS_COMMITTED`, `OP_STATUS_DEDUP`, or `OP_STATUS_CONFLICT`.
+3. **Never Mutate `IN_FLIGHT`:** If a user edits the same file while its previous op is `IN_FLIGHT`, queue/update a separate `PENDING` operation safely.
+4. **Conflict Handling:** When Coordinator returns `OP_STATUS_CONFLICT`, mark `pending_ops.sync_state = 'CONFLICT'`, save `conflict_note`, and trigger P4 `cache_read_file` to pull latest `v2` + `<stem>.conflict-<client>-<ts>.<ext>`.
 
 ---
 
-## 3. Staged Checklist
+## 3. Handoffs with Teammates
 
-- **Stage 0:** Align CLI commands, `local.db` schema, and Dashboard local API hooks with P4 & P7.
-- **Stage 1 (Roadmaps 1–2):** Implement `main.go` CLI and `offline_queue.go`; verify `PENDING` uploads persist across client restart during a 300s disconnect.
-- **Stage 2 (Roadmaps 3–4):** Implement `syncer.go` FIFO replay + `operation_id` retry + conflict fetch/notification; test Scenario 3 end-to-end.
-- **Stage 3 (Roadmaps 5–6):** Run automated 300s disconnect + concurrent edit conflict test; capture logs & build **Slides 10–11**.
+- **Calls P4 (`cache.c`, `state.c`):** Checks `state_is_online(ctx)` on `upload`; calls `cache_get_base_version` when queuing offline; updates cache via `cache_put_local` after sync succeeds.
+- **Calls P2 (`coord_service.c`):** Streams `OP_UPLOAD_START` + `OP_DATA_CHUNK` + `OP_DATA_END` and processes `OP_UPLOAD_RESULT`.
+- **Exposed to P7 (`ui_http.c`):** `pending_ops` table powers the Dashboard **Sync Center** (`PENDING`, `IN_FLIGHT`, `SYNCED`, `CONFLICT`).
 
 ---
 
-## 4. Presentation Slides Owned (Slides 10–11)
+## 4. Day 1–5 Checklist
 
-- **Slide 10 — Coda-Inspired Offline Queue & Sync Engine:** `pending/` + SQLite persistence, FIFO ordered replay, `operation_id` idempotency, and safe delete-after-commit invariant.
-- **Slide 11 — 300-Second Offline & Conflict Demo Evidence:** Real terminal/SQLite trace of 5-minute disconnect, app restart survival, reconnect auto-sync, and `conflict-A` preservation.
+- **Day 1 AM:** Co-design `aegis_client_internal.h` and CLI flags (`upload`, `download`, `ls`, `status`, `sync`, `daemon`) with P4 & P7.
+- **Day 1 PM:** Implement `offline_queue.c` (`pending/` + `local.db` `pending_ops` persistence across DB close/reopen) + `client_main.c` CLI parser.
+- **Day 2:** Link `libaegis_common.a`; implement `syncer.c` (FIFO replay thread + `OP_UPLOAD_START` stream + backoff retry + conflict handling).
+- **Day 3 (Gate 1):** Verify Scenario 2 (300s real disconnect: offline upload queues `PENDING`, survives `docker compose restart client-a`).
+- **Day 4 (Gate 2):** Verify Scenario 3 (reconnect auto-sync + concurrent edit conflict creating `report.conflict-client-a-*.txt`) & Scenario 5 (`operation_id` retry dedup).
+- **Day 5:** ASan/Valgrind leak check on `offline_queue.c` & `syncer.c`; complete **Slides 10–11**; rehearse.
+
+---
+
+## 5. Presentation Slides Owned (Slides 10–11)
+
+- **Slide 10 — Coda-Inspired Offline Queue & FIFO Syncer:** `pending/` + SQLite persistence, delete-after-commit invariant, `operation_id` retry safety.
+- **Slide 11 — 300-Second Disconnect & Conflict Sync Evidence:** Real terminal/SQLite logs showing 5-min disconnect, container restart survival, reconnect sync & conflict preservation.

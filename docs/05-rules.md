@@ -1,18 +1,18 @@
-# 05 — Team Rules & Professional Engineering Standards
+# 05 — Team Rules & C11 Engineering Standards
 
-To deliver **AegisFS 2.0** reliably across **7 parallel engineers** using **Go, gRPC, SQLite, Docker, and AWS**, every team member MUST follow these rules.
+To ship **AegisFS 2.0** across **7 parallel engineers in 5 days** using **C11, POSIX Threads, Binary TCP Sockets, SQLite3, and OpenSSL**, every member MUST obey these rules.
 
 ---
 
-## 1. `.proto` Contract Freeze & Parallelism Rule
+## 1. Day-1 Header Freeze & Parallelism Rule
 
-1. **Contract Freeze First (Phase 0):**
-   - All 7 members review and freeze `proto/aegisfs.proto` + `gen/aegisfspb/` before writing service/client logic.
-   - Once frozen, **nobody modifies RPC names, message fields, or status enums unilaterally**.
+1. **Day 1 Morning Header Freeze (08:00–10:00):**
+   - All 7 members review and merge `include/aegis_types.h`, `include/aegis_proto.h`, `include/aegis_common.h`, `include/aegis_coord_internal.h`, and `include/aegis_client_internal.h`.
+   - Once frozen, **nobody modifies RPC opcodes, struct fields, or function signatures unilaterally**.
 2. **Contract Change Protocol:**
-   - Any required `.proto` change must be proposed in the team chat, approved by affected module owners, and merged in a dedicated `[CONTRACT]` PR with regenerated `gen/aegisfspb/`.
+   - Any post-freeze header change requires team notice, approval from affected owners, and a dedicated `[CONTRACT]` PR updating all callers.
 3. **Mock-First Unblocking:**
-   - Never wait idle for another person's daemon. Implement against the generated Go gRPC interfaces (`aegisfspb.*Client` / `Unimplemented*Server`) and in-memory or temporary-directory SQLite tests until integration checkpoints.
+   - Never wait idle for another person's daemon. Write unit tests against the frozen C headers, temporary SQLite files, and loopback sockets until integration milestones.
 
 ---
 
@@ -21,59 +21,54 @@ To deliver **AegisFS 2.0** reliably across **7 parallel engineers** using **Go, 
 1. **`main` is Protected:** Direct pushes to `main` are forbidden. Every change merges via Pull Request (PR).
 2. **Branch Naming:**
    - `feat/p<1-7>-<short-topic>` (e.g., `feat/p4-client-cache`, `feat/p6-repair-worker`)
-   - `fix/p<1-7>-<issue>`
-   - `docs/<topic>`
+   - `fix/p<1-7>-<issue>` / `docs/<topic>`
 3. **Commit Message Convention (Conventional Commits):**
-   - `feat(client): persist offline queue in sqlite across restarts`
-   - `fix(coordinator): enforce base_version check inside single sqlite tx`
-   - `test(e2e): verify 300s disconnect and conflict copy creation`
-4. **PR Review Gate:**
-   - Every PR requires **1 peer approval** + clean **`go vet ./...` + `go test -race ./...`**.
+   - `feat(client): persist offline pending_ops in sqlite3 across restarts`
+   - `fix(coord): enforce base_version check inside BEGIN IMMEDIATE tx`
+   - `test(e2e): verify 300s docker network disconnect and conflict sync`
+4. **PR Gate (Fast 5-Day SLA):**
+   - Requires **1 peer approval** + clean **`make all && make test-unit`** (review within 2 hours so teammates aren't blocked).
 5. **Strict File Ownership:**
-   - Only modify files assigned to your role (see [03-architecture.md](./03-architecture.md) and [06-tasks.md](./06-tasks.md)).
+   - Edit only files assigned to your role ([03-architecture.md](./03-architecture.md) & [06-tasks.md](./06-tasks.md)).
 
 ---
 
-## 3. Go, gRPC & SQLite Engineering Standards
+## 3. C11 Coding, Memory, SQLite & Concurrency Standards
 
-### 3.1 Build & Static Checks (Mandatory)
-```bash
-gofmt -l .                 # Must output zero unformatted files
-go vet ./...               # Zero warnings
-go test -race ./...        # Zero test failures or data races
+### 3.1 Mandatory Compiler & Sanitizer Flags
+```makefile
+CFLAGS  = -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pedantic -pthread -Iinclude
+LDFLAGS = -lsqlite3 -lssl -lcrypto -lpthread
+ASAN    = -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 ```
 
-### 3.2 Correctness, Concurrency & Error Handling
-- **No Ignored Errors:** Check every `error` return explicitly (`if err != nil { return ... }`). Never discard errors with `_` on I/O, SQLite, or gRPC calls.
-- **Bounded RPC Deadlines:** Every gRPC call (`Ping`, `UploadFile`, `DownloadFile`, `PutFile`, `GetFile`) MUST use `context.WithTimeout` (except long-lived `WatchEvents` streams, which must respect cancellation & clean reconnect).
-- **Goroutine Lifecycle:** Every background loop (Ping probe, Callback watcher, Reconnect syncer, Storage heartbeat, Repair worker) MUST accept `ctx context.Context` and exit cleanly on `ctx.Done()`.
-- **SQLite Safety:**
-  - Enable `PRAGMA journal_mode=WAL;` and `PRAGMA busy_timeout=5000;` on both `coordinator.db` and `local.db`.
-  - Metadata mutations (`version` check + `files` update + `replicas` + `operations` insert) MUST happen inside a single atomic `BEGIN IMMEDIATE` SQLite transaction.
-- **Path Traversal & Disk Safety:**
-  - Storage Nodes MUST store objects strictly by `<file_id>_v<version>.dat`, never by user-supplied filename.
-  - Validate client filenames (reject `..`, NUL bytes, leading/trailing control chars).
-  - Always write files to `tmp/` -> `Sync()` -> verify **SHA-256** -> `os.Rename()` into `objects/` or `cache/`.
+### 3.2 Memory, Resource & String Safety
+- **Zero Leaks / Zero UB:** Every `malloc`/`calloc`, `FILE *`, socket FD, and `sqlite3_stmt *` MUST be released on all exit paths using a single `cleanup:` goto pattern.
+- **Safe Strings:** Ban `strcpy`, `strcat`, `sprintf`, `gets`. Always use `snprintf` and bounds-checked copies with explicit NUL termination (`AEGIS_MAX_PATH`, `AEGIS_MAX_NAME`).
+- **Zero Padding Garbage:** Call `memset(&hdr, 0, sizeof(hdr))` and `memset(&req, 0, sizeof(req))` before populating structs so uninitialized stack padding never breaks CRC32 or SHA-256.
 
-### 3.3 Offline & Integrity Honesty Rules
-- **Real Network Disconnection Only:** Client `ONLINE`/`OFFLINE` state MUST be driven by real `Ping` RPC timeouts against Coordinator—**never** add a fake UI "toggle offline" button that bypasses real networking.
-- **Safe Pending Queue:** Never delete a `pending/` file or mark `PENDING` -> `SYNCED` until the Coordinator commits and returns `COMMITTED` or `CONFLICT`.
-- **No Silent Data Loss:** Conflicts MUST keep the newer server version AND preserve the conflicting client upload under a distinct filename (`<name>.conflict-<client>-<ts>.<ext>`).
+### 3.3 SQLite3 C API (`libsqlite3`) Safety
+- Open every DB with `sqlite3_open_v2(...)` + `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`.
+- Always use parameterized prepared statements (`sqlite3_prepare_v2` + `sqlite3_bind_*` + `sqlite3_finalize`)—never format user strings into SQL!
+- Wrap metadata version checks, `operation_id` deduplication, and replica commits inside `BEGIN IMMEDIATE` ... `COMMIT` (rolling back explicitly on any error).
 
----
+### 3.4 Concurrency & Network Safety
+- **Lock Order (Coordinator):** If acquiring multiple mutexes, ALWAYS lock in order:
+  1. `db_mutex` (or SQLite `BEGIN IMMEDIATE`)
+  2. `node_table_mutex`
+  3. `callback_hub_mutex`
+- **No Blocking I/O Under Mutexes:** Copy node addresses or subscriber FDs to a stack array, unlock mutex, then perform TCP `send`/`recv` or `fsync()`.
+- **Socket Timeouts & `SIGPIPE`:** Call `signal(SIGPIPE, SIG_IGN)` at startup; set `SO_RCVTIMEO` and `SO_SNDTIMEO` (`2000–5000 ms`) on RPC sockets; loop on `EINTR` / short reads/writes.
+- **Path Traversal Guard:** Storage Nodes MUST store objects strictly as `objects/<file_id>_v<version>.dat` validated by UUID/digit checks—never concatenate user-supplied filenames into OS paths.
 
-## 4. Testing & Quality Gates
-
-| Gate | Requirement | When Run |
-| :--- | :--- | :--- |
-| **L1 — Unit & Race Tests** | `go test -race ./...` covering happy paths, SHA-256 corruption, `base_version` conflict, `operation_id` dedup, and SQLite reload | Before every PR |
-| **L2 — Docker 6-Scenario Suite** | Automated verification in Docker Compose: 2-client share, 300s real `docker network disconnect`, conflict creation, `docker kill` storage self-heal, Coordinator restart recovery | At Milestone Integration & Before Demo |
-| **L3 — AWS EC2 Live Check** | 2 physical laptops connecting over TLS + token to AWS EC2 Coordinator, recording RTT, MB/s, and AWS billing check | Before Presentation |
+### 3.5 Offline & Honesty Rules
+- **No Fake Offline Button:** `ONLINE`/`OFFLINE` MUST come strictly from real `OP_PING` network timeouts.
+- **Delete-After-Commit:** Never remove `pending/<op_id>` until Coordinator returns `OP_STATUS_COMMITTED`, `OP_STATUS_DEDUP`, or `OP_STATUS_CONFLICT`.
 
 ---
 
-## 5. Presentation & Demo Rules (7 Equal Speakers)
+## 4. Testing & Presentation Gates
 
-- **Equal Speaking Split:** 16 slides total (~2 minutes per speaker across all 7 members + live demo).
-- **Real Evidence Only:** Every chart, timestamp, SHA-256 output, and recovery latency shown in slides MUST come from actual runs (`Docker` or `AWS EC2`).
-- **Backup Recording Rule:** Record a clean 1080p screencast of the 300s offline + self-healing + Dashboard demo on Docker as backup in case conference room Wi-Fi drops during AWS live demo.
+- **Unit + ASan Gate:** Every role owns a C unit test binary under `tests/unit/` passing cleanly under `make asan && make test-unit`.
+- **Docker 6-Scenario Gate:** `make test-e2e` verifies 2-client sharing, real 300s `docker network disconnect`, concurrent conflict copy, `docker kill storage-2` self-healing, and Coordinator restart persistence.
+- **Presentation Gate:** 16 slides total (~2 min per person across all 7 roles), real terminal logs/screenshots + 1080p backup demo video.

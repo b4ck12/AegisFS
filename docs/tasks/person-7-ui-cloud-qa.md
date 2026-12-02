@@ -1,43 +1,50 @@
-# Role 7: Web Dashboard UI, Docker Chaos Lab, AWS EC2 & QA Lead (14.28%)
+# Role 7: Web Dashboard UI, Docker Chaos Lab, AWS EC2 & QA/Deck Lead (14.28%)
 
-**Module Group:** D — UI, DevOps, Cloud Deployment & E2E QA  
+**Module Group:** D — Web UI, Build System, Docker Chaos Lab, AWS Cloud & E2E/Deck Lead  
 **Branch:** `feat/p7-ui-cloud-aws`  
-**Target:** Build the localhost Web Dashboard, manage `Makefile` + Docker Compose (Chaos Lab), deploy to AWS EC2 (TLS + 2 laptops), automate the 6-scenario E2E suite, and assemble the final presentation deck.
+**Goal:** Build the C-served localhost Web Dashboard, maintain `Makefile` + Docker Compose (Chaos Lab), deploy to AWS EC2 (TLS + 2 laptops), automate the 6-scenario E2E verification, and assemble the 16-slide deck.
 
 ---
 
-## 1. Owned Files
+## 1. Exact Files Owned
 
-| File | Responsibility |
+| File | Exact Responsibilities |
 | :--- | :--- |
-| `ui/server.go` & `ui/web/*` | Localhost Web Dashboard (HTML/JS or React build): **Files**, **Sync Center** (`ONLINE`/`OFFLINE`/`PENDING`/`SYNCED`/`CONFLICT`), **Overview/Replica Map**, real repair/sync event log |
-| `Makefile` | Root build, `proto`, `test`, `docker-up`, `test-e2e` targets |
-| `deploy/Dockerfile.*` & `deploy/docker-compose.yml` | Container images + local 6-container cluster (`coordinator`, `storage-1..3` with separate volumes, `client-a`, `client-b`) |
-| `deploy/aws/*` | EC2 setup script, TLS cert generator, VPC/Security Group guide (1 Coordinator EC2 + 3 Storage EC2 or budget single-EC2) |
-| `tests/e2e/run_e2e.sh` | Automated verification for Scenarios 1–5 (2-client share, real 300s `docker network disconnect`, conflict, `docker kill storage-2`, restart persistence) |
+| `Makefile` | Root C11 build (`all`, `asan`, `test-unit`, `docker-up`, `test-e2e`, `clean`) |
+| `src/ui/ui_http.c` | Lightweight C HTTP/1.1 server thread (`:8081` on client-a, `:8082` on client-b) serving `src/ui/web/` static files + `/local/status`, `/local/files`, `/local/queue` JSON from P4/P5 `local.db` |
+| `src/ui/web/index.html`, `app.js`, `styles.css` | Single-page Web Dashboard with 3 tabs: **Files** (shared + cached + `STALE_UNVERIFIED` badge), **Sync Center** (`ONLINE`/`OFFLINE` real Ping badge, `PENDING`/`SYNCED`/`CONFLICT` queue), **Overview / Replica Map** (3 Storage Nodes + `HEALTHY`/`DEGRADED` + timestamped repair log from P3 `:8080`) |
+| `deploy/Dockerfile.coord`, `Dockerfile.storage`, `Dockerfile.client` | Minimal Debian/Alpine C11 multi-stage images |
+| `deploy/docker-compose.yml` | 1 Coordinator (`:9000`, `:8080`) + 3 Storage Nodes (isolated volumes) + `client-a` (`:8081`) + `client-b` (`:8082`) on bridge network `aegisfs_net` |
+| `deploy/aws/ec2-setup.sh`, `gen-tls.sh`, `vpc-security-groups.md` | Self-signed/CA OpenSSL cert generator, AWS EC2 setup (1 Coordinator + 3 Storage or budget single-EC2), Security Group rules |
+| `tests/e2e/run_e2e.sh` | Automated script verifying Scenarios 1–5 (including real 300s `docker network disconnect` and `docker kill storage-2`) |
 
 ---
 
-## 2. Dashboard Views Required (`AegisFS-2.docx` Roadmap 05)
+## 2. Dashboard Data Sources (Zero Fake Data!)
 
-1. **Files & Cache View:** Shared server files + local `cache/` entries (clearly labeling `VALID`, `INVALIDATED`, or `STALE_UNVERIFIED` when offline).
-2. **Sync Center:** Connection badge (`ONLINE` / `OFFLINE` driven strictly by real Ping state), persistent `PENDING` queue, `SYNCED` history, and `CONFLICT` alerts with both file links.
-3. **Overview / Replica Map & Logs:** Live Storage Node health (`ONLINE` / `OFFLINE`), per-file replica placement across `storage-1..3`, `HEALTHY` / `DEGRADED` status, and timestamped repair/sync event feed from P3's API.
+- **Local Client Endpoints (`ui_http.c` -> `local.db` + `state.c`):**
+  - `GET /local/status` -> `{ client_id, state: "ONLINE"|"OFFLINE", pending_count, last_ping_ms }`
+  - `GET /local/files` -> cached entries (`VALID` / `STALE_UNVERIFIED` / `INVALIDATED`)
+  - `GET /local/queue` -> `pending_ops` (`PENDING`, `IN_FLIGHT`, `SYNCED`, `CONFLICT`, `conflict_note`)
+- **Coordinator Endpoints (P3 `api_status.c` on `:8080`):**
+  - Fetches `/api/status`, `/api/files`, `/api/nodes`, `/api/events` when online; if client is `OFFLINE`, Dashboard disables Coordinator panel cleanly while **local Files & Sync Center continue working offline**!
 
 ---
 
-## 3. Staged Checklist
+## 3. Day 1–5 Checklist
 
-- **Stage 0:** Merge `Makefile` + initial `docker-compose.yml` skeleton after `.proto` freeze.
-- **Stage 1 (Roadmaps 1–2):** Spin up Docker Compose (`coordinator`, `storage-1`, `client-a`, `client-b`) and build `ui/` skeleton reading local client SQLite/HTTP state.
-- **Stage 2 (Roadmaps 3–4):** Expand Compose to 3 Storage Nodes, complete full Web Dashboard (`Files`, `Sync Center`, `Replica Map`, `Logs`), and write `tests/e2e/run_e2e.sh`.
-- **Stage 3 (Roadmaps 5–6):** Deploy to AWS EC2 (TLS + token + Security Groups), test 2 physical laptops over Internet, record RTT/MB/s/cost, merge all 7 members' slides, record 1080p backup video, and run 2 rehearsals.
+- **Day 1 AM:** Merge `Makefile` + directory structure during header freeze so all 7 compile immediately.
+- **Day 1 PM:** Build `deploy/Dockerfile.*`, `deploy/docker-compose.yml` skeleton, and `src/ui/web/` layout (`Files`, `Sync Center`, `Replica Map`).
+- **Day 2:** Implement `src/ui/ui_http.c` (`:8081` HTTP/JSON bridge reading `local.db` & `state_is_online`) and wire `app.js` to both `:8081/local/*` and P3's `:8080/api/*`.
+- **Day 3 (Gate 1):** Boot full 6-container Compose cluster; run Scenario 1 (2 clients share) & Scenario 2 (real `docker network disconnect aegisfs_net client-a` for 300s) watching UI `OFFLINE` + `PENDING` states live.
+- **Day 4 (Gate 2 + AWS):** Run full `tests/e2e/run_e2e.sh` (Scenarios 1–5); run `deploy/aws/gen-tls.sh` & deploy to AWS EC2 (`Scenario 6`) with 2 physical laptops over Internet, recording RTT, `MB/s`, and AWS cost.
+- **Day 5:** Merge all 7 teammates' slides into the 16-slide deck, record 1080p backup demo video, write **Slides 1 & 14–16**, and lead 2 full rehearsals.
 
 ---
 
 ## 4. Presentation Slides Owned (Slides 1 & 14–16)
 
-- **Slide 1 — Problem, Official Requirements & Team Ownership:** Topic 6 goals, AFS+Coda design summary, 7-person equal split.
-- **Slide 14 — Web Dashboard & Docker Chaos Lab:** UI screenshots showing `OFFLINE` / `PENDING` / `CONFLICT` / `Replica Map` during chaos tests.
-- **Slide 15 — AWS EC2 Cloud Deployment & 6-Scenario Scorecard:** AWS VPC/TLS architecture + actual latency, throughput (`MB/s`), AWS cost, and pass/fail scorecard.
-- **Slide 16 — Live Demo, System Limitations & Q&A:** Live 2-client / 5-min offline / self-healing walkthrough + honest limits & Future Work.
+- **Slide 1 — Overview & Requirements:** Topic 6 goals, AFS+Coda architecture summary, 7-person equal split.
+- **Slide 14 — Web Dashboard & Docker Chaos Lab:** Screenshots of `Files`, `Sync Center` (`OFFLINE`/`PENDING`/`CONFLICT`), and `Replica Map` during chaos runs.
+- **Slide 15 — AWS EC2 Deployment & 6-Scenario Scorecard:** EC2/VPC/TLS diagram + measured RTT, throughput (`MB/s`), AWS cost & pass/fail matrix.
+- **Slide 16 — Live Demo, Limitations & Future Work:** Live 2-client / 5-min offline / self-healing demo + honest limitations & Future Work.

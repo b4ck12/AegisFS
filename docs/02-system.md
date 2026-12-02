@@ -1,80 +1,70 @@
-# 02 — System Design: AFS Foundations, Offline Sync & High Availability
+# 02 — System Design: AFS Foundations, Offline Sync & High Availability (C11)
 
-This document explains how **AegisFS 2.0** combines the **Andrew File System (AFS)** design (from the course reference), **Coda-inspired disconnected operation**, and **cloud-ready storage replication**.
+This document details how **AegisFS 2.0** implements **Andrew File System (AFS)** semantics, **Coda-style 5-minute offline synchronization**, and **`RF=2` self-healing storage** in pure **C11**.
 
 ---
 
 ## 1. Applying AFS Principles (Lecturer Reference Alignment)
 
-Traditional AFS scales by moving caching and file operations onto clients while keeping the server authoritative on metadata and invalidations. AegisFS 2.0 implements these four AFS concepts at the application layer (no kernel module or OpenAFS installation required):
-
-| AFS Concept | Classic AFS Definition | AegisFS 2.0 Implementation |
+| AFS Concept | Classic AFS Definition | AegisFS 2.0 Implementation (C11) |
 | :--- | :--- | :--- |
-| **Vice (Server Tier)** | Dedicated file servers holding authoritative files, metadata, and namespace | **Coordinator** (metadata, versions, callback registry, repair orchestration) + **3 Storage Nodes** (persistent file data) |
-| **Venus (Client Tier)** | User-space agent on each workstation managing local disk cache & RPCs | **Client Agent** (`cache/`, `pending/`, `local.db`, CLI + localhost Dashboard API) |
-| **Whole-File Caching** | Fetch the *entire file* on open/download rather than individual blocks; serve reads/writes locally | Client downloads full file (<= 50 MiB demo limit), verifies SHA-256, stores in `cache/<file_id>`, and serves subsequent reads locally without network round-trips |
-| **Callback Promises & Breaks** | Server promises to notify clients if a cached file changes; on mutation, server breaks callbacks to invalidate stale caches | `WatchEvents` **gRPC server streaming**: when a client commits a new version, Coordinator pushes `FILE_UPDATED` invalidation to other connected clients. If stream drops, clients fall back to `GetFileVersion` polling every **5s** and upon reconnect |
-| **Session (Close-to-Open) Semantics** | Local edits are private until closed/flushed; other clients see updates only after commit completes | Users edit files locally in external editors and commit/upload via Client Agent. Changes become visible globally only after atomic Coordinator commit (`version` increment) |
+| **Vice (Server Tier)** | Dedicated file servers holding authoritative files, metadata, and namespace | **C Coordinator Daemon** (`aegis-coordinator`: metadata, versions, callback registry, repair orchestration) + **3 C Storage Daemons** (`aegis-storage`) |
+| **Venus (Client Tier)** | User-space agent managing local disk cache & RPCs | **C Client Agent** (`aegis-client`: `cache/`, `pending/`, `local.db`, CLI + localhost Web UI bridge) |
+| **Whole-File Caching** | Fetch the *entire file* on open/download; serve subsequent reads locally | Client downloads full file (<= 50 MiB), verifies SHA-256, stores atomically in `cache/<file_id>`, and serves subsequent reads locally with zero network round-trips |
+| **Callback Promises & Breaks** | Server pledges to notify clients on file change; on write commit, server breaks callbacks to invalidate stale caches | Persistent TCP push connection (`OP_WATCH_EVENTS`): when a client commits a new version, Coordinator pushes `EVENT_FILE_UPDATED` to other connected clients. If push socket drops, clients fall back to `OP_GET_VERSION` polling every **5s** and on reconnect |
+| **Session (Close-to-Open) Semantics** | Local edits remain private until closed/flushed; other clients see updates only after commit | Users edit files locally and upload/save via Client Agent; updates become visible globally only after atomic Coordinator SQLite commit + `RF=2` storage confirmation |
 
 ---
 
-## 2. Offline Operation & Synchronization (Coda-Inspired 5-Minute Survival)
-
-To satisfy the requirement *"still work under condition of losing connection to server in 5 min then being reconnected after that"*:
+## 2. Offline Operation & Synchronization (5-Minute Survival)
 
 ### 2.1 Real Connectivity State Machine (No Fake Toggles)
-- Client Agent sends `Ping` RPC to Coordinator every **3–5 seconds** with a short RPC deadline (e.g., `2s`).
-- Consecutive RPC timeout/transport failure transitions Client state from **`ONLINE`** -> **`OFFLINE`**.
-- Successful `Ping` transitions **`OFFLINE`** -> **`ONLINE`** and immediately triggers the **Reconnect Sync Loop**.
+- Client Agent's `state_thread` sends `OP_PING` RPC every **3–5 seconds** with a **2000 ms** socket timeout (`SO_RCVTIMEO`/`SO_SNDTIMEO`).
+- Socket connect/timeout failure transitions Client state from **`ONLINE`** -> **`OFFLINE`**.
+- Successful `OP_PING` transitions **`OFFLINE`** -> **`ONLINE`** and signals the `sync_thread` (`pthread_cond_signal`) to replay `pending_ops`.
 
 ### 2.2 Behavior While `ONLINE` vs. `OFFLINE`
 
 | Action | When `ONLINE` | When `OFFLINE` (up to & beyond 300s) |
 | :--- | :--- | :--- |
-| **Read / Download** | Serve from `cache/` if callback valid & version matches; otherwise stream from Storage via Coordinator, verify SHA-256, update `cache/` | Serve directly from `cache/` (or latest local `pending/` copy). UI tags cached files as **`STALE_UNVERIFIED` ("may be outdated")** since server callbacks cannot arrive. Uncached files cleanly report **`UNAVAILABLE_OFFLINE`** |
-| **Create / Upload / Edit** | Stream directly to Coordinator -> 2 Storage Nodes -> update `cache/` with `SYNCED` status | Write new/edited bytes into `pending/<op_id>`, record operation (`file_id`, `base_version`, `operation_id`, `sha256`) in SQLite `local.db`, mark status **`PENDING`** |
-| **App Restart While Offline** | Resumes normal cache | Both `pending/` files and SQLite queue survive restarts untouched |
+| **Read / Download** | Serve from `cache/` if `cache_state == VALID` & SHA-256 matches; otherwise fetch via `OP_DOWNLOAD_FILE`, verify SHA-256, update `cache/` | Serve from `cache/` (or latest local `pending/` copy). UI & CLI tag response **`STALE_UNVERIFIED` ("may be outdated")**. Uncached files return **`ERR_UNAVAILABLE_OFFLINE`** |
+| **Upload / Edit** | Stream via `OP_UPLOAD_FILE` -> Coordinator -> 2 Storage Nodes -> update `cache/` as `SYNCED` | Copy bytes atomically to `pending/<op_id>`, insert `(operation_id, file_name, base_version, sha256, sync_state='PENDING')` into `local.db` |
+| **Process Restart** | Reloads valid `cache/` | Both `pending/` files and SQLite `pending_ops` survive restarts intact |
 
 ### 2.3 Reconnect Synchronization & Safety Invariants
-1. **Strict Ordering & Single In-Flight per File:** Queued operations replay sequentially in creation order; only one pending edit per file is kept/coalesced or queued cleanly without mutating an actively transmitting operation.
-2. **Safety-First Queue Deletion:** Client **MUST NOT** delete `pending/<op_id>` or mark `SYNCED` until Coordinator confirms durable commit.
-3. **Idempotency (`operation_id`):** Every upload/update generates a unique UUID `operation_id`. If a network blip causes a client retry after Coordinator already committed, Coordinator detects `operation_id` in its `operations` table and returns the prior committed result without creating duplicate versions.
+1. **FIFO Ordering & Single In-Flight Guard:** Queued operations replay strictly in `created_at` order. An operation marked `IN_FLIGHT` is never modified concurrently; at most one pending op per file is active.
+2. **Delete-After-Commit Rule:** Client **MUST NOT** delete `pending/<op_id>` until Coordinator returns `OP_STATUS_COMMITTED`, `OP_STATUS_DEDUP`, or `OP_STATUS_CONFLICT`.
+3. **Idempotency (`operation_id`):** Every mutation carries a 36-char UUID string `operation_id`. Replaying the same `operation_id` after a timeout returns `OP_STATUS_DEDUP` with the already-committed metadata—never creating duplicate versions.
 
-### 2.4 Version-Based Conflict Resolution (Zero Silent Overwrite)
-- Every file carries a monotonic integer `version` (`v1, v2, ...`).
-- When Client A edits `report.txt` offline, it records `base_version = 1`.
-- Meanwhile, online Client B commits an update, advancing `report.txt` on Coordinator to `version = 2`.
-- When Client A reconnects and submits `(file=report.txt, base_version=1)`:
-  - Inside a single **SQLite transaction**, Coordinator compares `base_version == current_version` (`1 != 2`).
-  - **Conflict Detected:** Coordinator **keeps `v2`** as the primary `report.txt` AND saves Client A's upload as a separate conflict file (`report.conflict-A-<ts>.txt`, status **`CONFLICT`**), recording an event so both versions are preserved and visible in the Dashboard. No complex auto-merge is attempted.
+### 2.4 Version-Based Conflict Resolution
+- Inside a single **SQLite `BEGIN IMMEDIATE` transaction**, Coordinator checks `base_version == current_version`:
+  - **Match:** Commits `new_version = current_version + 1` (`OP_STATUS_COMMITTED`).
+  - **Mismatch (e.g., Client A edited `v1` offline while Client B committed `v2`):** Coordinator keeps `v2` as primary `report.txt`, stores A's bytes under `<stem>.conflict-<client_id>-<unix_ts>.<ext>`, inserts an event, and returns `OP_STATUS_CONFLICT` so **zero edits are lost**.
 
 ---
 
 ## 3. High Availability, Replication (`RF = 2`) & Self-Healing
 
-AegisFS 2.0 protects against storage node crashes and silent disk corruption:
-
 - **Whole-File Replication (`RF = 2`) across 3 Storage Nodes:**
-  - Every committed version of a file (`<file_id>_v<version>`) is persisted on **2 distinct Storage Nodes** before Coordinator commits metadata and returns success to the uploading client.
-  - Both Storage Nodes verify the incoming stream's **SHA-256** digest and persist atomically (`write temp -> fsync -> rename`) before acknowledging.
+  - Coordinator selects 2 distinct `ONLINE` Storage Nodes and streams `OP_PUT_FILE(<file_id>_v<version>, sha256, bytes)`.
+  - Both Storage Nodes write `tmp/<uuid>.tmp -> fsync() -> SHA-256 verify -> rename()` to `objects/<file_id>_v<version>.dat` before Coordinator commits SQLite metadata.
 - **Heartbeat & Failure Detection:**
-  - Each Storage Node sends `StorageHeartbeat` every **3 seconds** to Coordinator (`node_id`, `free_bytes`, `disk_status`).
-  - After **3 missed heartbeats (~9–10 seconds)**, Coordinator marks the node **`OFFLINE`**.
+  - Storage Nodes send `OP_STORAGE_HB` every **3 seconds** (`node_id`, `listen_addr`, `free_bytes`, `stored_keys` on startup/rejoin).
+  - After **3 missed heartbeats (~9–10 seconds)**, Coordinator's `repair_thread` marks the node **`OFFLINE`**.
 - **Read Failover:**
-  - On `DownloadFile`, if the primary Storage Node times out or returns bytes failing **SHA-256** verification, Coordinator/Client transparently fails over to the **2nd healthy replica**.
+  - During `OP_DOWNLOAD_FILE`, if the primary Storage Node times out or returns bytes failing **SHA-256**, Coordinator transparently fails over to the **2nd healthy replica**.
 - **Autonomous Self-Healing Worker:**
-  - A background worker on Coordinator scans periodically for committed files whose `healthy_replica_count < RF (2)`.
-  - If 1 healthy replica remains and a 3rd healthy Storage Node does not yet hold that file version, Coordinator copies the file from the healthy replica to the 3rd node, verifies **SHA-256**, and atomically updates the `replicas` table in SQLite.
-  - If `< 2` healthy Storage Nodes exist in the entire cluster, the file is marked **`DEGRADED`** in metadata and surfaced on the Dashboard until a node joins/recovers.
-  - When an offline Storage Node rejoins, it reconciles its stored file IDs against Coordinator metadata, pruning obsolete/deleted files.
+  - Background `repair_thread` scans `coordinator.db` every **3 seconds** for committed files with `< 2` `ONLINE` replicas.
+  - Copies `<file_id>_v<version>.dat` from the healthy replica (`OP_GET_FILE`) to a 3rd `ONLINE` node lacking it (`OP_PUT_FILE`), verifies SHA-256, and updates `replicas` atomically.
+  - If `< 2` `ONLINE` Storage Nodes exist in the cluster, marks the file **`DEGRADED`** on the Dashboard until a node recovers.
 
 ---
 
 ## 4. Security, Cloud Topology & Known Trade-Offs
 
-- **Cloud Transport Security:** On AWS EC2, gRPC traffic between Clients and Coordinator uses **TLS** plus a **shared client bearer token** in gRPC metadata; Storage Nodes sit inside a private VPC subnet reachable only by Coordinator via AWS Security Groups.
-- **Documented System Limitations (Honesty in Design):**
+- **Transport Security (AWS EC2):** OpenSSL TLS (`SSL_CTX` + server cert/CA verification) + shared bearer token in RPC header/handshake between Clients and Coordinator; Storage Nodes sit inside a private AWS VPC subnet restricted by Security Groups.
+- **Honest System Limitations:**
   - Uncached files cannot be downloaded while `OFFLINE`.
-  - Coordinator is a single control-plane instance backed by SQLite (high availability applies to Storage Nodes and offline Client availability; multi-Coordinator Raft is Future Work).
-  - Losing both replicas of an `RF = 2` file simultaneously makes recovery impossible.
-  - Running multiple Docker containers on a single EC2 VM proves *process* fault tolerance, whereas multi-EC2 deployment proves *machine* fault tolerance.
+  - Coordinator is a single control-plane node backed by SQLite WAL (Raft multi-Coordinator HA is Future Work).
+  - Losing both replicas of an `RF = 2` file simultaneously prevents recovery.
+  - Multi-container testing on 1 EC2 VM proves *process* fault tolerance; multi-EC2 proves *machine* fault tolerance.
