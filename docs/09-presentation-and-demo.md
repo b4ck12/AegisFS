@@ -1,69 +1,53 @@
-# 09 — Presentation Blueprint, Live Demo Script & Q&A Prep
+# 09 — Presentation Blueprint, Demo Script & Q&A Prep
 
-This guide ensures all **7 team members** deliver a cohesive, equal-share **15–17 minute midterm presentation** backed by verified metrics and a bulletproof demo.
+This guide structures the **16-slide midterm presentation** across all **7 equal speakers** (~2 minutes each) plus a live/recorded demo covering all official requirements (`2+ clients`, `upload/download`, `5-min offline & reconnect`, `RPC`, `AFS principles`, `RF=2 self-healing`, `AWS`).
 
 ---
 
-## 1. Slide Deck Structure (16 Slides — ~2 Min per Speaker)
+## 1. Slide Deck Structure (16 Slides — Equal Share Across 7 Speakers)
 
 | Slide | Speaker | Title | Key Visual / Evidence to Include |
 | :--- | :--- | :--- | :--- |
-| **1** | **Person 7** | AegisFS: Self-Healing Distributed Storage | Team roster + 7 Distributed Systems requirements checklist |
-| **2** | **Person 1** | Communication: Binary TCP Wire Protocol | 32-byte `aegis_proto_hdr_t` diagram + framing/CRC design |
-| **3** | **Person 1** | Concurrency & Integrity Kernel | Ring-buffer `pthread` pool diagram + CRC32 throughput (`MB/s`) |
-| **4** | **Person 2** | DFS Control Plane & WAL Persistence | Master/Chunk separation + `master.wal`/`master.ckpt` recovery flow |
-| **5** | **Person 2** | Scalability & Balanced Placement | Dynamic node scale-out (`4 -> 6` nodes) + chunk skew % chart |
-| **6** | **Person 3** | ChunkServer Storage Engine | `.blk` + `.meta` layout + atomic `tmp -> fsync -> rename` flow |
-| **7** | **Person 3** | Streaming I/O & Corruption Guard | Local read/write benchmark + bit-rot detection trace |
-| **8** | **Person 4** | Consistency: Quorum Writes & Leases | `RF=3`, `W=2` parallel fan-out diagram + lease conflict handling |
-| **9** | **Person 4** | Monotonic Versioning & Read-Repair | Stale rejoined node rejection + read failover sequence |
-| **10** | **Person 5** | Fault Tolerance: Heartbeat State Machine | `2s` heartbeat, `4s SUSPECT`, `6s DEAD` timeline diagram |
-| **11** | **Person 5** | Autonomous Self-Healing & Scrubber | P2P `OP_REPLICATE_CHUNK` flow + real `< 15s` recovery log |
-| **12** | **Person 6** | Parallel Computing: MapReduce on AegisFS | Data-local Map -> Shuffle/Sort -> Reduce architecture diagram |
-| **13** | **Person 6** | MapReduce Speedup & Task Recovery | `1-worker` vs `4-worker` speedup bar chart + locality hit % |
-| **14** | **Person 7** | Cloud Deployment & Container Topology | Docker Compose multi-node diagram + cloud scale-out script |
-| **15** | **Person 7** | End-to-End Verification Scorecard | Pass/Fail matrix (E2E Integrity, Kill Node, Bit-Rot, MR Chaos) |
-| **16** | **Person 7** | Live Demo & Future Work | Live terminal walkthrough + Future Work (Raft Multi-Master, Erasure Coding) |
+| **1** | **Person 7** | AegisFS 2.0: AFS-Inspired High-Availability DFS | Topic 6 requirements checklist + team roster (7 equal roles) |
+| **2** | **Person 1** | RPC-Based Communication & `.proto` Contracts | `CoordinatorService` & `StorageService` gRPC diagram + 64 KiB streaming |
+| **3** | **Person 1** | Transport Security, Deadlines & Integrity | TLS + bearer token flow, RPC timeout deadlines, SHA-256 verification |
+| **4** | **Person 2** | Vice Coordinator & Transactional Metadata | SQLite schema (`files`, `replicas`, `operations`) + `operation_id` idempotency |
+| **5** | **Person 2** | Session Semantics & Version Conflict Engine | `base_version` optimistic check + `v2` vs `report.conflict-A.txt` preservation |
+| **6** | **Person 3** | AFS Callback Promises & Cache Invalidation | `WatchEvents` gRPC server-streaming sequence + 5s `GetFileVersion` fallback |
+| **7** | **Person 3** | Coordinator Sync API & Live Event Telemetry | Real-time status/event JSON endpoints powering the Web Dashboard |
+| **8** | **Person 4** | Venus Client Agent & Whole-File Caching | `cache/` + `local.db` architecture + cold server fetch vs warm cache latency chart |
+| **9** | **Person 4** | Real Connectivity Detection (`ONLINE` / `OFFLINE`) | 3–5s `Ping` timeout state machine + `STALE_UNVERIFIED` offline read warning |
+| **10** | **Person 5** | Coda-Inspired 300s Offline Queue & Syncer | `pending/` + SQLite queue persistence across app restarts + FIFO replay |
+| **11** | **Person 5** | 5-Minute Disconnect & Reconnect Verification | Actual 300s offline log + Client B seeing synced file + conflict copy screenshot |
+| **12** | **Person 6** | Storage Nodes & Whole-File `RF = 2` Replication | 3 Storage Nodes layout (`<file_id>_v<ver>.dat`) + dual-node atomic commit |
+| **13** | **Person 6** | Heartbeats, Read Failover & Self-Healing | 3s heartbeat -> `OFFLINE` -> repair copy to 3rd node + measured repair time |
+| **14** | **Person 7** | Localhost Web Dashboard & Docker Chaos Lab | Screenshots of Files, Sync Center (`PENDING`/`CONFLICT`), and Replica Map |
+| **15** | **Person 7** | AWS EC2 Deployment & 6-Scenario Scorecard | Multi-EC2/VPC architecture + real AWS RTT, throughput (`MB/s`), and cost table |
+| **16** | **Person 7** | Live Demo Walkthrough, Limitations & Future Work | Live 2-laptop/Docker demo + honest limits (single Coordinator -> future Raft) & Q&A |
 
 ---
 
-## 2. Live Demo Script (2.5 Minutes — Terminal Split-Screen)
+## 2. Live Demo Checklist (3 Minutes — Prepared + 1080p Backup Video)
 
-Prepare **3 terminal panes** before going on stage (plus a recorded 1080p backup video ready in case of projector failure):
-- **Pane 1:** `docker compose logs -f master` (shows heartbeats, `DEAD` detection, healing queue, and WAL commits live)
-- **Pane 2:** Interactive CLI (`watch -n 1 docker compose exec cli aegis-cli cluster-status`)
-- **Pane 3:** Demo execution commands run by Person 7:
-
-```bash
-# Step 1 (15s): Upload 10 MB file with RF=3 & verify healthy status
-aegis-cli put /data/demo10m.bin /demo/file.bin --rf 3
-aegis-cli stat /demo/file.bin
-
-# Step 2 (30s): Kill chunk-2 live -> watch Pane 1 detect DEAD at 6s and heal RF=3!
-docker compose kill chunk-2
-sleep 12
-aegis-cli stat /demo/file.bin        # Shows RF=3 restored across remaining nodes
-aegis-cli get /demo/file.bin /tmp/recovered.bin
-sha256sum /data/demo10m.bin /tmp/recovered.bin
-
-# Step 3 (45s): Run Data-Local MapReduce WordCount on 50 MB text in AegisFS
-aegis-cli mr-run wordcount /data/corpus50m.txt /mr-out/demo --reducers 2
-aegis-cli ls /mr-out/demo
-```
+1. **Before Stage:**
+   - Have AWS EC2 (or Docker Chaos Lab) running with `Client A` (`:8081`), `Client B` (`:8082`), and `Coordinator` (`:8080`) dashboards open side-by-side.
+   - Keep a 1080p pre-recorded screencast of the full 300s disconnect + storage kill test ready in case Wi-Fi drops.
+2. **Demo Flow on Stage:**
+   - **Step 1 (2 Clients Share):** Client A uploads `report.txt` (`v1`) -> Client B UI/CLI downloads & verifies identical SHA-256 (`cache/` warm read vs cold download timing).
+   - **Step 2 (Offline 5-Min Flow + Conflict):** Disconnect Client A from network (`docker network disconnect` or laptop Wi-Fi off; show fast-forwarded timer or live 5-min background run started earlier in the talk!). A reads cached `report.txt`, edits/queues `report.txt` + `offline_note.txt` (`PENDING`), while online Client B updates `report.txt` to `v2`. Reconnect A -> `offline_note.txt` appears on B, `report.txt` stays `v2`, and `report.conflict-A-*.txt` is preserved!
+   - **Step 3 (Storage Kill & Self-Healing):** Kill `storage-2` -> uncached Client B downloads cleanly via `storage-1` failover -> Replica Map shows `repair worker` copying missing replica onto `storage-3` and restoring `RF = 2`!
 
 ---
 
 ## 3. Anticipated Instructor Q&A Cheat Sheet
 
-Keep answers concise (20–30 seconds) and grounded in what AegisFS actually implements:
-
-1. **Q: Isn't a single Master a Single Point of Failure (SPOF)?**
-   - *A (Person 2):* Yes, for a 5-day scope we chose a single Master for simple strong metadata consistency, paired with an `fsync`-backed WAL (`master.wal`) + checkpoints so Master recovers state cleanly on restart. Full HA active-passive failover via **Raft consensus** is our top Future Work item.
-2. **Q: Where does AegisFS sit on the CAP Theorem?**
-   - *A (Person 4):* For file writes, AegisFS favors **CP (Consistency + Partition Tolerance)** on chunk commits via majority write quorum (`W=2` of `3`) and monotonic versioning—if `< 2` replicas ACK, the write fails rather than leaving split-brain data. Reads remain **available** as long as at least 1 healthy uncorrupted replica is reachable.
-3. **Q: Why use a custom Binary TCP protocol instead of HTTP/REST or gRPC?**
-   - *A (Person 1):* In pure C11 without external dependencies, a fixed 32-byte network-order frame header gives exact framing (`read_exact`), zero JSON parsing overhead, and direct streaming of 1–64 MiB binary chunks with end-to-end CRC32 checks.
-4. **Q: How do you prevent a crashed node with outdated data from serving stale reads when it comes back?**
-   - *A (Person 4 / Person 5):* Every chunk carries a monotonic `version`. On rejoin, the ChunkServer sends `OP_FULL_BLOCK_REPORT`; Master compares reported versions against committed metadata and issues `OP_DELETE_CHUNK` for any stale or deleted chunk IDs.
-5. **Q: How does MapReduce take advantage of AegisFS rather than just reading over the network?**
-   - *A (Person 6):* Each container co-locates `aegis-chunk` and `aegis-mr-worker`. The MapReduce Coordinator queries `OP_GET_FILE_LOCS` and schedules Map tasks onto workers sharing the host of a valid chunk replica first, avoiding cross-node data copies during the Map phase.
+1. **Q: How does AegisFS reflect the Andrew File System (AFS) reference?**
+   - *A (P3 / P4):* We follow AFS's **Vice/Venus** split, **whole-file caching** on the client (`cache/`), **session (close-to-open) semantics** on updates, and **server-pushed callback breaks** (`WatchEvents` gRPC stream) to invalidate stale client caches. We also add Coda-inspired disconnected queuing for the 5-minute offline requirement.
+2. **Q: Why does a file read work offline for 5 minutes, and what if the file wasn't cached beforehand?**
+   - *A (P4 / P5):* AFS whole-file caching stores previously opened/downloaded files in `cache/`. While disconnected, Venus serves cached files (explicitly marked `STALE_UNVERIFIED` because callbacks cannot arrive) and stages new uploads/edits in `pending/` + SQLite. Uncached files honestly report `UNAVAILABLE_OFFLINE`—you cannot invent uncached bytes offline.
+3. **Q: How do you prevent data loss when two clients edit the same file while one is offline for 5 minutes?**
+   - *A (P2 / P5):* Each edit records `base_version`. On reconnect, Coordinator checks `base_version == current_version` inside an atomic SQLite transaction. If another client committed `v2` first, Coordinator keeps `v2` and saves the reconnecting client's upload as `report.conflict-<client>-<ts>.txt`, preserving both versions.
+4. **Q: Why start with whole-file `RF = 2` instead of 4 MiB chunks?**
+   - *A (P6):* Whole-file replication across 3 Storage Nodes gives clean `RF=2` availability, SHA-256 verification, failover reads, and autonomous self-healing within our project timeline without complex partial-chunk garbage collection, while keeping demo files <= 50 MiB fast over gRPC streaming.
+5. **Q: What happens if a client retries an upload right after a network blip?**
+   - *A (P1 / P2):* Every upload carries a client-generated UUID `operation_id` persisted in SQLite on both client and Coordinator. Replaying the same `operation_id` returns `OP_STATUS_DEDUP` with the already-committed metadata instead of creating duplicate versions.

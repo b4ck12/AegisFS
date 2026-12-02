@@ -1,177 +1,150 @@
 ---
 name: aegisfs-code-standard
-description: Apply the shared AegisFS engineering standards when implementing, modifying, debugging, refactoring, testing, or reviewing code. Enforce readable, explicit, concise, complete, and consistent implementations with minimal necessary files, abstractions, and dependencies.
+description: Apply the shared AegisFS 2.0 engineering standards when implementing, modifying, debugging, refactoring, testing, or reviewing code. Enforce readable, explicit, concise, complete, and consistent Go/gRPC/SQLite/Web implementations with minimal necessary files, abstractions, and dependencies.
 ---
 
-# AegisFS Shared Engineering Standards
+# AegisFS 2.0 Shared Engineering Standards
 
 > **Rule Key:** **MUST / MUST NOT** denote mandatory rules. **Prefer / Should** denote strong recommendations.
 
 ## 1. Repository Context & Scope
 
-- **Confirmed Stack:** Pure **C11**, POSIX Threads (`pthreads`), BSD/POSIX TCP sockets, custom 32-byte big-endian binary RPC (`AEGIS_MAGIC = 0x41454753`), `Makefile`, Docker / Docker Compose, and POSIX shell scripts. Zero external C runtime dependencies.
-- **Authoritative Specs:** `docs/03-architecture.md` (topology, file ownership, core structs), `docs/05-rules.md` (team rules, compiler flags, lock hierarchy), `docs/07-protocol-and-contracts.md` (wire payloads), `docs/08-dev-setup-and-testing.md` (build, env vars, chaos tests).
+- **Confirmed Stack:** **Go (`>= 1.22`)**, **gRPC + Protocol Buffers** (`proto/aegisfs.proto` -> `gen/aegisfspb/`), **SQLite** (WAL mode, `modernc.org/sqlite` or agreed driver), **SHA-256** streaming digests, **HTML/JS (or built React)** localhost Web Dashboard (`ui/`), `Makefile`, **Docker / Docker Compose**, and **AWS EC2** deployment scripts.
+- **Authoritative Specs:** `docs/03-architecture.md` (topology, file ownership, SQLite schemas, disk layout), `docs/05-rules.md` (team rules, Go/SQLite standards), `docs/07-protocol-and-contracts.md` (`aegisfs.proto` services & messages), `docs/08-dev-setup-and-testing.md` (build, env vars, 6 verification scenarios).
 - **Project State:**
-  - *Implemented:* Engineering documentation (`README.md`, `TODO.md`, `docs/01`–`09`, `docs/tasks/person-1..7`).
-  - *In-Scope Milestones:* `include/*.h`, `libaegis_common.a`, `aegis-master`, `aegis-chunk`, `aegis-mr-master`, `aegis-mr-worker`, `aegis-cli`/`client_sdk.c`, `Makefile`, Docker/cloud scripts, unit and E2E tests.
-  - *Out-of-Scope Roadmap (MUST NOT implement unless explicitly requested):* Multi-Master Raft/Paxos HA, FUSE mount, TLS/Kerberos, dynamic `.so` MapReduce plugins, erasure coding.
-- You **MUST NOT** assume planned code already exists, switch technology stacks, or introduce unconfirmed frameworks/languages.
+  - *Implemented:* Engineering & project planning docs (`README.md`, `TODO.md`, `AegisFS-2.docx`, `docs/01`–`09`, `docs/tasks/person-1..7`).
+  - *In-Scope Milestones:* `proto/aegisfs.proto` + `gen/aegisfspb/`, `pkg/common/`, `coordinator/` (Vice metadata, conflict engine, AFS `WatchEvents` callbacks, `/api/*` telemetry, `RF=2` replication & repair), `storage/` (3 nodes, UUID-keyed disk store, 3s heartbeats), `client/` (Venus `cache/`, `pending/`, `local.db`, real `Ping` state, FIFO syncer, CLI), `ui/` (localhost Web Dashboard), `deploy/` (Docker Compose + AWS EC2 TLS/Security Groups), unit & 6-scenario E2E tests. *(4 MiB chunking is an optional stretch goal only after whole-file `RF=2` core passes.)*
+  - *Out-of-Scope (MUST NOT implement unless explicitly requested):* Multi-Coordinator Raft/Paxos HA, FUSE/OpenAFS kernel mounts, Kubernetes, MapReduce compute framework, or automated text diff/merge on conflicts.
+- You **MUST NOT** assume planned code already exists, switch languages/stacks, or build out-of-scope components.
 
 ## 2. Core Philosophy & Decision Priority
 
 **Simple. Explicit. Complete. Consistent.**
 
 Resolve trade-offs in this strict order:
-1. Correctness and data integrity.
-2. Functional completeness within requested scope.
+1. Correctness, crash/offline safety, and data integrity.
+2. Functional completeness within requested scope (Roadmaps 1–6).
 3. Readability and explicitness.
-4. Consistency with existing AegisFS code and specs.
+4. Consistency with existing AegisFS 2.0 code and `.proto`/SQLite contracts.
 5. Maintainability and testability.
 6. Minimal necessary complexity.
 7. Performance where measured and justified.
 
-Prefer the simplest **correct and complete** implementation over the shortest. Apply KISS, YAGNI, and practical DRY pragmatically—never drop error handling, validation, concurrency safety, or edge cases to save lines, and never build unrequested features.
+Prefer the simplest **correct and complete** implementation over clever shortcuts. Apply KISS, YAGNI, and practical DRY pragmatically—never skip error checks, transaction boundaries, SHA-256 verification, or race safety to save lines.
 
 ## 3. Readability, Naming & Comments
 
-Every function MUST be readable, modifiable, and explainable by any teammate without asking the author.
+Every package and function MUST be readable, modifiable, and explainable by any teammate without asking the author.
 
-- **Naming Conventions (C11, aligned with `docs/05-rules.md`):**
-  - Types: `snake_case_t` (`aegis_chunk_meta_t`, `aegis_node_state_t`).
-  - Functions: `<module>_<verb>_<noun>` (`ns_create_file`, `chunk_verify_crc32`, `alloc_pick_nodes`, `health_mark_node_dead`, `heal_enqueue_chunk`).
-  - Variables & booleans: descriptive nouns and condition predicates (`replica_count`, `last_heartbeat_ms`, `is_healthy`, `has_quorum`, `can_repair`).
-  - Constants/macros/enums: `UPPER_SNAKE_CASE` prefixed with `AEGIS_`, `OP_`, `ERR_`, `NODE_`, or `MR_`.
-- **MUST NOT** use vague identifiers (`data1`, `temp2`, `obj`, `process()`, `check()`, `handle_stuff()`), cryptic abbreviations, magic numbers/strings for business rules, clever one-liners, nested ternaries, unnecessary macros, or hidden side effects.
-- **Control Flow:** Prefer linear flow with guard clauses/early returns and explicit loops. Keep each function cohesive; do not split functions mechanically to chase arbitrary line limits.
-- **Language & Comments:** Write all identifiers, comments, technical docs, and commit messages in clear English. Comments MUST explain **WHY** (invariants, lock order, recovery assumptions, protocol trade-offs), never narrate **WHAT**. Do not add decorative banners, line-by-line narration, or unresolved `TODO`/`FIXME` markers for required behavior.
+- **Go Conventions (`gofmt` mandatory):**
+  - Exported symbols: `PascalCase` (`UploadFile`, `CallbackHub`, `ReplicaManager`).
+  - Unexported symbols: `camelCase` (`baseVersion`, `pendingPath`, `verifyChecksum`).
+  - Descriptive names reflecting domain intent (`operationID`, `storageKey`, `conflictName`, `isOnline`, `hasValidCallback`).
+- **MUST NOT** use vague identifiers (`data1`, `temp2`, `obj`, `process()`, `doWork()`), swallow errors with `_` on I/O/DB/RPC calls, use magic strings/numbers for protocol statuses or timeouts, or leave unresolved `TODO`/`FIXME` markers for required features.
+- **Control Flow:** Prefer linear flow with guard clauses and early returns (`if err != nil { return ... }`).
+- **Language & Comments:** Write all identifiers, comments, technical docs, and commit messages in clear English. Comments MUST explain **WHY** (transaction invariants, AFS callback fallback reasoning, retry safety), never narrate **WHAT**.
 
-```c
+```go
 /* Avoid */
-// Check if node is alive.
-if (n->st == 0) return 1;
+// Check base version
+if baseVer != curVer { return conflict }
 
 /* Prefer */
-/* SUSPECT nodes stay readable for existing chunks but are excluded from new allocations. */
-if (node->state == NODE_ALIVE) {
-    return true;
+/* Optimistic base_version mismatch preserves the newer committed version and isolates
+   the offline edit as a conflict copy so neither client loses work silently. */
+if meta.BaseVersion != currentVersion {
+    return s.saveConflictCopy(ctx, tx, meta, tmpPath, actualSHA)
 }
 ```
 
 ## 4. Minimal Files, Abstractions & Dependencies
 
-**Minimize files without destroying cohesion or component boundaries.**
+**Minimize files without destroying subsystem boundaries.**
 
-- Follow the canonical file map in `docs/03-architecture.md`. **MUST NOT** create a new file when logic fits coherently in an existing owned file.
-- Create a new file only for a clear technical reason: independent responsibility, component boundary, real reuse, test isolation, or build requirement.
-- **MUST NOT** introduce: empty folders, placeholder files, pass-through wrappers, speculative abstractions, duplicate structs without distinct purpose, generic `utils/`/`helpers/` dumping grounds, unrequested architectural patterns (Clean Architecture, DDD, CQRS, microservices), redundant README clones, or temporary/build artifacts in Git.
-- Keep real subsystem boundaries intact (`common`, `master`, `chunk`, `mr`, `client`); never merge independent daemons to shrink file count.
-- **Abstractions & Dependencies:** Prefer concrete C implementations until abstraction brings measurable value. Extract shared logic only for shared domain responsibility. **MUST NOT** add external C libraries (e.g., `cJSON`, `libcurl`) or upgrade dependencies outside scope; if a dependency is ever genuinely required, justify its benefit and maintenance cost first and never replace core AegisFS distributed storage logic with a library.
+- Follow the canonical file map in `docs/03-architecture.md`. **MUST NOT** create new files when logic fits cleanly inside an existing owned file.
+- **MUST NOT** introduce empty directories, pass-through wrapper layers, speculative interfaces with one implementation unless needed for unit test mocking, generic `utils/` dumping grounds, unrequested frameworks (Clean Architecture, DDD, microservices), or build/data artifacts (`bin/`, `*.db`, `cache/`, `pending/`) in Git.
+- Keep real daemon boundaries intact (`coordinator`, `storage`, `client`, `ui`, `pkg/common`).
+- **Dependencies:** Keep external Go dependencies minimal (`google.golang.org/grpc`, `google.golang.org/protobuf`, agreed SQLite driver, `google/uuid`). **MUST NOT** pull in bloated ORMs, message brokers, or distributed consensus libraries.
 
-## 5. Functional Completeness & Error Handling
+## 5. Functional Completeness, Error Handling & Transactions
 
 Every implementation MUST be real, complete, and executable within scope.
 
-- **MUST NOT:** return hardcoded fake data, use mocks in production paths, report success after an operation fails, leave empty/stub RPC handlers or CLI commands, disable `-Werror`/assertions/tests to hide failures, or implement unrelated changes. (Mocks and fixtures belong strictly in `tests/`.) If a requirement cannot be completed, report exact missing pieces and root cause.
-- **Error Handling & Reliability:**
-  - Validate all inputs at RPC, CLI, filesystem, and buffer boundaries.
-  - Check every return value explicitly; **MUST NOT** silently ignore errors or log-and-continue as if succeeded.
-  - Use consistent `aegis_err_t` codes (`ERR_INVALID_ARG`, `ERR_NOT_FOUND`, `ERR_ALREADY_EXISTS`, `ERR_FILE_LOCKED`, `ERR_NO_HEALTHY_NODES`, `ERR_QUORUM_FAILED`, `ERR_CRC_MISMATCH`, `ERR_STALE_VERSION`, `ERR_NET_IO`, `ERR_DISK_IO`) and log context via `AEGIS_LOG_*`.
-  - Apply timeouts to all network calls. Retry only bounded, safe/idempotent operations—never infinite retries.
-  - Handle partial failures safely; never crash a daemon on a single bad request or use `abort()`/`assert()` as runtime control flow.
-  - Release every allocation, FD, and lock on all exit paths using a single `cleanup:` goto pattern:
+- **MUST NOT:** return hardcoded fake data, fake offline status toggles in the UI instead of real `Ping` timeouts, leave empty/stub RPC handlers, ignore errors, or disable tests/`-race` checks. (Mocks belong strictly in `*_test.go`.)
+- **Error Handling & Resource Cleanup:**
+  - Always check every `error` return explicitly. Use `defer` cleanly for closing files, SQLite rows/transactions (`defer tx.Rollback()` before `tx.Commit()`), and gRPC streams.
+  - Validate inputs at RPC, CLI, HTTP, and filesystem boundaries.
+  - Map errors cleanly to gRPC `codes.*` (`InvalidArgument`, `NotFound`, `DeadlineExceeded`, `Unavailable`, `FailedPrecondition`, `Internal`) and `OpResultStatus` enums.
+  - Apply `context.WithTimeout` deadlines to all RPCs except long-lived `WatchEvents` streams, and ensure background goroutines exit cleanly on `ctx.Done()`.
+- **Atomic SQLite & Disk Writes:**
+  - Open SQLite with `PRAGMA journal_mode=WAL;` and `PRAGMA busy_timeout=5000;`.
+  - Perform `operation_id` deduplication, `base_version` check, `files` update, `replicas` insert, and `operations` insert inside a single `BEGIN IMMEDIATE` transaction.
+  - Write binary payloads to `tmp/<uuid>.tmp` -> `Sync()` -> verify **SHA-256** -> `os.Rename()` to `objects/<file_id>_v<version>.dat` (or client `cache/<file_id>` / `pending/<op_id>`). Remove temp files on failure.
 
-```c
-int chunk_write_file(const char *tmp_path, const void *buf, size_t len) {
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return ERR_DISK_IO;
+## 6. Go Concurrency, gRPC, SQLite & Docker/AWS Conventions
 
-    int rc = AEGIS_OK;
-    if (write_all(fd, buf, len) != AEGIS_OK || fsync(fd) != 0) {
-        rc = ERR_DISK_IO;
-        goto cleanup;
-    }
-cleanup:
-    if (close(fd) != 0 && rc == AEGIS_OK) rc = ERR_DISK_IO;
-    if (rc != AEGIS_OK) unlink(tmp_path);
-    return rc;
-}
-```
+- **Concurrency & Race Safety:**
+  - Protect shared in-memory maps (`CallbackHub` subscribers, storage node status caches) with `sync.RWMutex`; never perform blocking gRPC calls or disk `Sync()` while holding an in-memory mutex (copy subscriber channels, unlock, then send non-blocking).
+  - Run `go test -race ./...` to verify zero data races across concurrent uploads, callbacks, heartbeats, and sync loops.
+- **gRPC Streaming & Transport:**
+  - Stream files in **64 KiB** chunks (`oneof payload { meta, chunk }`) with `total_size <= 50 MiB` validation for demo bounds.
+  - Propagate `authorization: Bearer <token>` and TLS credentials cleanly via `pkg/common/auth.go` when enabled (mandatory for AWS EC2).
+- **Docker & AWS Deployment:**
+  - Keep `deploy/Dockerfile.*` and `deploy/docker-compose.yml` concise and driven by env vars (`AEGIS_COORD_ADDR`, `AEGIS_CLIENT_ID`, `AEGIS_DATA_DIR`, `AEGIS_NODE_ID`, `AEGIS_CLIENT_TOKEN`, `AEGIS_TLS_*`).
+  - Give each of the 3 Storage Nodes and 2 Clients isolated persistent volumes; never share a storage volume across multiple storage containers.
 
-## 6. C11, Concurrency, Networking & Docker Conventions
+## 7. AegisFS 2.0 Domain Invariants
 
-- **Compiler & Memory Safety:**
-  - MUST compile cleanly with: `gcc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pedantic -pthread -Iinclude`.
-  - Verify zero leaks/UB with `-fsanitize=address,undefined -g -O1 -fno-omit-frame-pointer` (`make asan`) or `valgrind --leak-check=full`.
-  - Document ownership for every `malloc`/`calloc`. **MUST NOT** use `strcpy`, `strcat`, `sprintf`, or `gets`; use `snprintf` and bounds-checked copies with explicit NUL termination (`AEGIS_MAX_PATH`, `AEGIS_MAX_HOST`).
-  - Zero-initialize wire/on-disk structs with `memset(&s, 0, sizeof(s))` before populating fields so padding bytes never corrupt CRC32 values.
-- **Concurrency (`pthreads`):**
-  - **Master Lock Order (MUST obey):** `1. namespace_lock` -> `2. node_table_lock` -> `3. lease_lock` -> `4. heal_queue_lock`. Never acquire an earlier lock while holding a later one.
-  - **MUST NOT** hold mutexes or WAL locks across network I/O or slow disk `fsync`—copy metadata to local stack variables, unlock, then perform I/O.
-  - Use `AEGIS_LOG_INFO`/`WARN`/`ERR` from `aegis_log.h`; never call raw `printf` from daemon worker threads. Drain thread pools and `pthread_join()` cleanly on `SIGINT`/`SIGTERM`.
-- **Binary TCP Networking:**
-  - Convert all multi-byte header/struct fields to big-endian network byte order in `codec.c` (`htonl`/`ntohl`, `aegis_htonll`/`aegis_ntohll`). Validate `AEGIS_MAGIC`, `version`, `header_crc32`, `payload_len <= max_payload`, and `payload_crc32`.
-  - Set `SO_RCVTIMEO` and `SO_SNDTIMEO` (`5000 ms` default), `SO_REUSEADDR` before `bind()`, and ignore `SIGPIPE` (`signal(SIGPIPE, SIG_IGN)` or `MSG_NOSIGNAL`).
-  - Loop over short reads/writes and `EINTR` via `net_send_all`/`net_recv_all`; explicitly handle `0` (EOF) and `EAGAIN`/`ETIMEDOUT`.
-- **Docker & Deployment:**
-  - Keep `Dockerfile` (multi-stage minimal Linux) and `docker-compose.yml` concise and driven by 12-factor env vars (`AEGIS_MASTER_HOST`, `AEGIS_MASTER_PORT`, `AEGIS_DATA_DIR`, `AEGIS_CHUNK_SIZE`, `AEGIS_RF`, etc.).
-  - Give every ChunkServer its own isolated persistent volume, meaningful health checks, and zero hardcoded credentials.
+Apply each invariant according to the active roadmap (`docs/06-tasks.md`); never assume unimplemented roadmaps exist.
 
-## 7. AegisFS Domain Invariants
-
-Apply each invariant according to the active milestone; do not assume unimplemented milestones exist.
-
-- **Domain Vocabulary (use consistently):** `Master`, `ChunkServer`, `File`, `Chunk`, `Replica`, `Metadata`, `WAL`, `Checkpoint`, `Lease`, `Quorum`, `Heartbeat`, `CRC32`, `Replication Factor (RF)`, `Allocator`, `Self-Healing`, `Scrubber`, `Quarantine`, `MapReduce`.
-- **Component Boundaries:**
-  - `Master`: namespace, metadata, WAL/checkpoint persistence, placement allocator, leases, node health, healing orders (never proxies bulk chunk bytes).
-  - `ChunkServer`: atomic `.blk` + `.meta` persistence, chunk streaming, version guards, heartbeat/P2P replication/scrubber agents.
-  - `MapReduce`: locality-aware scheduling (`mr_master`), co-located Map/Shuffle/Reduce (`mr_worker`), built-in jobs (`mr_jobs`).
-  - `Client CLI / SDK`: user interface and C SDK calling real RPCs.
-  - `Docker/Deploy`: container orchestration only, never replacing storage logic.
-- **Upload, Download & Consistency:**
-  - Single source of truth for defaults in `include/aegis_types.h` (`AEGIS_DEFAULT_CHUNK = 1048576` / 1 MiB via `AEGIS_CHUNK_SIZE`; `AEGIS_DEFAULT_RF = 3` via `AEGIS_RF`; `AEGIS_WRITE_QUORUM = 2`).
-  - Preserve chunk ordering, enforce per-file write leases (`ERR_FILE_LOCKED`), bump monotonic chunk `version` on mutations, and place replicas on distinct ChunkServers.
-  - Commit a chunk to Master (`OP_COMMIT_CHUNK` + WAL `fsync`) only after quorum `W >= 2` replicas confirm atomic `tmp -> fsync -> rename` write + CRC32 verification.
-  - Reads assemble chunks in order, verify version and CRC32, fail over to healthy replicas and notify Master (`OP_REPORT_CORRUPT`) on mismatch, and **MUST NOT** return corrupted or incomplete data as success.
-- **Integrity, Heartbeats & Self-Healing:**
-  - Use IEEE 802.3 CRC32 (`aegis_crc32.h`) for frames, `.meta` sidecars, WAL records, and scrubbing, and `sha256sum` for E2E whole-file checks. Never roll custom cryptographic primitives or treat checksums as authentication/encryption.
-  - Heartbeat cadence `2s`, `SUSPECT` at `4s`, `DEAD` at `6s`. Distinguish node `ALIVE` from replica integrity (`30s` scrubber moves corrupt `.blk` files to `quarantine/` and reports corruption).
-  - Rejoining ChunkServers send `OP_FULL_BLOCK_REPORT`; Master sends `OP_DELETE_CHUNK` for stale or deleted chunks.
-  - Self-healer prioritizes fewest live replicas (`RF=1` before `RF=2`), deduplicates concurrent repairs for the same chunk, pulls from a verified source to a distinct healthy target, verifies CRC32 before updating metadata, and reports degraded/unavailable state honestly when nodes or valid replicas are missing.
-- **System Limitations (Honesty Rules):** Never claim Master high availability, equate Docker containers with separate physical hosts, equate replication with backups, fabricate throughput/recovery numbers, or fake `cluster-status` output.
+- **Domain Vocabulary (use consistently):** `Coordinator (Vice)`, `Client Agent (Venus)`, `Storage Node`, `Whole-File Cache`, `Callback Promise`, `Callback Break (WatchEvents)`, `Session Semantics`, `ONLINE / OFFLINE`, `PENDING / SYNCED / CONFLICT`, `operation_id`, `base_version`, `RF=2`, `DEGRADED`, `Repair Worker`.
+- **AFS & Offline Consistency:**
+  - `ONLINE` <-> `OFFLINE` transitions ONLY via real `Ping` RPC probes (`3–5s` interval + bounded timeout).
+  - Online reads check `cache/` (`VALID` + SHA-256 match); on `EVENT_FILE_UPDATED` callback break or 5s `GetFileVersion` mismatch, mark cache `INVALIDATED` and re-fetch via RPC.
+  - Offline reads serve `cache/` (or latest `pending/` copy) explicitly tagged **`STALE_UNVERIFIED`**; uncached files offline MUST fail cleanly with an unavailable-offline error.
+  - Offline uploads/edits write to `pending/` + SQLite `pending_ops` (`PENDING`) surviving client restarts. Never delete `pending/` data until Coordinator returns `OP_STATUS_COMMITTED`, `OP_STATUS_DEDUP`, or `OP_STATUS_CONFLICT`.
+  - Keep at most one active in-flight op per file during reconnect FIFO replay; never mutate an `IN_FLIGHT` operation.
+- **Replication (`RF = 2`) & Self-Healing:**
+  - Storage Nodes key disk objects strictly by `<file_id>_v<version>.dat`—never join raw user filenames into OS paths.
+  - Uploads commit ONLY after **2 distinct Storage Nodes** persist and confirm matching **SHA-256**.
+  - Downloads fail over automatically to the 2nd healthy replica on timeout or SHA-256 mismatch.
+  - Storage Nodes heartbeat every `3s`; 3 missed heartbeats (~9–10s) mark node `OFFLINE`. Background repair copies under-replicated (`1 < RF=2`) objects to a healthy 3rd node, verifies SHA-256, and updates `replicas` (or marks `FILE_DEGRADED` if `< 2` online nodes exist).
+- **System Limitations (Honesty Rules):** Never claim Coordinator HA/Raft, claim uncached files are readable offline, fake `300s` offline runs with UI toggles, equate single-EC2 multi-container runs with multi-machine fault tolerance, or fabricate latency/throughput/AWS cost numbers.
 
 ## 8. Security & Configuration
 
-- **MUST NOT** hardcode secrets, tokens, or passwords, commit sensitive `.env` files, or log credentials or raw user file contents.
-- Validate all paths, filenames, chunk IDs, sizes, and frame lengths (`max_payload`). Reject path traversal (`..`, NUL/invalid separators) in namespace and disk path builders.
-- Centralize configuration defaults with explicit units (`_ms`, `_s`, `_bytes`) in `include/aegis_types.h` and env-var parsing; never scatter duplicate constants.
-- Do not expose unguarded chaos/admin controls; remember plain binary TCP is local/demo-scoped and requires network isolation or transport encryption on public networks.
+- **MUST NOT** hardcode tokens, AWS keys, or TLS private keys in source files or commit `.pem`/`.key`/`.env` secrets to Git.
+- Reject path traversal (`..`, NUL bytes, control characters) on every logical filename and storage key.
+- Centralize env-var parsing and defaults in `pkg/common/config.go` with explicit units (`_ms`, `_s`, `_bytes`).
+- Restrict AWS EC2 Storage Node ports to Coordinator inside private VPC Security Groups; require TLS + client bearer token on public Coordinator gRPC endpoints.
 
 ## 9. Testing & Verification
 
-- Test observable behavior (happy path, failure paths, edge cases, and regression tests for bug fixes) with descriptive test names (`test_write_quorum_partial_failure`).
-- Prefer deterministic tests (simulated clocks/barriers) over arbitrary `sleep` calls in unit tests; avoid redundant test boilerplate.
-- Milestone-relevant distributed test scenarios:
-  - Put/get byte-for-byte integrity (`sha256sum`), multi-chunk files, exact and non-multiple chunk boundary sizes.
-  - Storage node crash/offline (`ALIVE -> SUSPECT -> DEAD`), corrupted `.blk` / CRC32 mismatch, stale version rejection, write lease conflict.
-  - Quorum `W=2/3` partial failure pass vs `1/3` `ERR_QUORUM_FAILED`, insufficient healthy nodes, zero valid replicas.
-  - Self-healing priority, deduplication, success and failure handling; concurrent operations under race/sanitizer checks; MapReduce locality and mid-job worker crash recovery.
-- Run actual repo gates as they become available: `make all`, `make asan`, `make test-unit`, `make test-e2e` (and Valgrind). **MUST NOT** claim tests passed without running them or weaken assertions to pass.
+- Write deterministic unit tests in `*_test.go` (using `t.TempDir()`, local gRPC `bufconn` or loopback ports, and controlled clocks/contexts rather than brittle long sleeps) covering happy paths, error paths, and edge cases.
+- Mandatory verification scenarios (`docs/08-dev-setup-and-testing.md`):
+  1. Two clients sharing + SHA-256 integrity + cold server vs warm cache timing.
+  2. Real `300s` network disconnect (`docker network disconnect`): offline cached read, persistent `PENDING` queue across restart.
+  3. Reconnect FIFO sync + concurrent edit conflict (`v2` kept + `<name>.conflict-<client>-<ts>.<ext>` created).
+  4. Storage node kill (`docker kill`), failover download from uncached client, and autonomous `RF=2` repair onto 3rd node.
+  5. Duplicate `operation_id` retry idempotency + Coordinator restart durability.
+  6. AWS EC2 2-laptop TLS run with recorded RTT, `MB/s`, and cost.
+- Run actual repo checks (`gofmt -l .`, `go vet ./...`, `go test -race ./...`, Docker E2E) and report exact observed results—never claim a check passed without running it.
 
 ## 10. Standard Agent Workflow, Team Git Rules & Definition of Done
 
 ### Workflow
-- **Before Coding:** (1) Read `AGENTS.md` and this skill. (2) Clarify requirements and acceptance criteria. (3) Read relevant specs/code and confirm owned files. (4) Reuse existing helpers (`libaegis_common`). (5) Identify affected contracts/boundaries. (6) Choose the simplest complete design.
-- **While Coding:** Edit only task-scoped owned files; preserve conventions, frozen headers, and API compatibility; write real logic with full error handling; do not refactor or reformat unrelated code.
-- **After Coding:** Review full `git diff`; remove dead code/unused includes you introduced; verify every new file or abstraction is justified; run build/sanitizer/tests; report exact changes, verification results, and any remaining limits.
+- **Before Coding:** (1) Read `AGENTS.md` and this skill. (2) Confirm requirements and acceptance criteria. (3) Read relevant specs/code and verify owned files (`docs/06-tasks.md`). (4) Reuse `gen/aegisfspb/` and `pkg/common/`. (5) Choose the simplest complete Go design.
+- **While Coding:** Edit only task-scoped owned files; preserve frozen `.proto` contracts and SQLite schemas; handle every error and context cancellation; do not refactor unrelated code.
+- **After Coding:** Review `git diff`; run `gofmt`, `go vet`, and `go test -race ./...`; report exact changes, verification results, and remaining gaps.
 
 ### Team Git Rules (7 Parallel Engineers)
-- Check `git status` and current branch before editing. Keep each commit and PR focused on one goal—never mix features, unrelated refactors, and repo-wide formatting.
-- **MUST NOT** push directly to `main`, force push, rewrite shared branch history, or overwrite/revert teammates' changes.
-- Respect file ownership (`docs/06-tasks.md`). Shared header/protocol changes require team notice, affected-owner approval, and a `[CONTRACT]` PR updating all consumers.
+- Check `git status` and current branch before editing. Keep commits focused on one goal.
+- **MUST NOT** push directly to `main`, force push, rewrite shared branch history, or revert teammates' changes.
+- Respect module ownership (`docs/06-tasks.md`). Changes to `proto/aegisfs.proto` require team consensus and a `[CONTRACT]` PR.
 - Branch naming: `feat/p<1-7>-<short-topic>`, `fix/p<1-7>-<issue>`, `docs/<topic>`, `chore/<topic>`.
-- Commit messages (Conventional Commits): `feat(chunk): implement atomic write and crc32 sidecar`, `fix(master): release lease on commit failure`, `test(mr): add wordcount locality test`, `chore: add shared AegisFS engineering standards`.
+- Commit messages (Conventional Commits): `feat(client): persist pending ops in sqlite across restarts`, `fix(coordinator): enforce base_version inside single tx`, `test(e2e): automate 300s disconnect and conflict sync`.
 
 ### Definition of Done
-A task is done only when: requested behavior is completely implemented with no fake/stub code; code is readable, explicit, and follows C11/domain conventions; boundaries, ownership, and minimal-file/dependency rules are respected; error paths, memory/FD safety, concurrency, security, and integrity are handled; applicable builds/checks were actually run; and existing behavior is unbroken.
+A task is done only when: requested behavior is completely implemented with no fake/stub logic; Go code passes `gofmt`, `go vet`, and `go test -race ./...`; ownership, `.proto`, SQLite transaction, and disk-safety invariants hold; applicable tests were actually run; and existing behavior remains unbroken.
 
-**Final Litmus Test:** *Can another teammate understand, explain, modify, and debug this code without asking the original author?* If not, simplify and clarify it before finishing.
+**Final Litmus Test:** *Can another teammate read, run, debug, and present this module without asking the original author?* If not, simplify and clarify it before finishing.

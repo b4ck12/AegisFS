@@ -1,136 +1,150 @@
-# 08 — Developer Setup, Build & Chaos Testing Runbook
+# 08 — Developer Setup, Build & 6-Scenario Chaos Verification
 
-This runbook gives every team member exact commands to set up their local environment, compile with safety checks, run unit tests, boot the multi-node Docker cluster, and execute failover/bit-rot/MapReduce verification.
-
----
-
-## 1. Prerequisites & Environment Setup
-
-Because AegisFS targets **POSIX/Linux C11 + Sockets + `pthreads`**, Windows users MUST compile and run inside **WSL2 (Ubuntu 22.04/24.04)** or **Docker Desktop**.
-
-### Install Build & Debugging Tools (Ubuntu / WSL2)
-```bash
-sudo apt update && sudo apt install -y \
-    build-essential gcc make gdb valgrind \
-    docker.io docker-compose-v2 python3 git
-```
-
-### Verify Toolchain
-```bash
-gcc --version        # >= 11.x recommended
-make --version
-docker compose version
-```
+This runbook gives every team member exact commands to set up Go, Protocol Buffers, SQLite, Docker Compose, and AWS EC2, and to run the **6 mandatory verification scenarios** from `AegisFS-2.docx`.
 
 ---
 
-## 2. Standard Build & Test Targets (`Makefile` Contract)
+## 1. Prerequisites & Local Toolchain
+
+### Install Tools (Ubuntu / WSL2 / macOS)
+- **Go `>= 1.22`**
+- **Protocol Buffers compiler (`protoc`)** + Go gRPC plugins:
+  ```bash
+  go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+  go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+  ```
+- **Docker & Docker Compose v2**
+- **SQLite CLI (`sqlite3`)** for inspecting `coordinator.db` and `local.db` during debugging.
+
+> **SQLite Driver Note:** Prefer `modernc.org/sqlite` (pure Go, zero CGO headaches across Linux/Windows/Docker Alpine) or `github.com/mattn/go-sqlite3` (CGO enabled). Decide once in `go.mod` on Day 1.
+
+---
+
+## 2. Standard `Makefile` Targets
 
 | Command | Purpose | Expected Result |
 | :--- | :--- | :--- |
-| `make all` | Compile all binaries (`aegis-master`, `aegis-chunk`, `aegis-mr-master`, `aegis-mr-worker`, `aegis-cli`) with `-Wall -Wextra -Werror` | 0 warnings, 0 errors |
-| `make asan` | Compile with `-fsanitize=address,undefined -g` for memory/UB checks | Catches leaks, UAF, OOB immediately |
-| `make test-unit` | Build and execute all 7 module unit test binaries under `tests/unit/` | 100% pass before opening any PR |
-| `make test-e2e` | Boot Docker cluster & run `tests/e2e/run_e2e.sh` | Full DFS + Failover + Bit-Rot + MR pass |
-| `make clean` | Remove `build/` artifacts and temporary test data | Clean working tree |
+| `make proto` | Compile `proto/aegisfs.proto` -> `gen/aegisfspb/` | Clean regeneration with zero diff unless contract updated |
+| `make build` | Compile `aegis-coordinator`, `aegis-storage`, `aegis-client` | Binaries in `bin/` |
+| `make test` | Run `gofmt`, `go vet ./...`, and `go test -race ./...` | 100% pass, zero race warnings |
+| `make docker-up` | Build & start 1 Coordinator + 3 Storage Nodes + Client A + Client B | All 6 containers healthy |
+| `make test-e2e` | Run automated 6-scenario verification (`tests/e2e/run_e2e.sh`) | All 6 scenarios verified |
 
 ---
 
-## 3. Environment Variables Reference (12-Factor Config)
+## 3. Environment Variables Reference
 
 | Variable | Default | Used By | Description |
 | :--- | :--- | :--- | :--- |
-| `AEGIS_MASTER_HOST` | `127.0.0.1` | Chunk, MR, CLI | Master hostname or container DNS (`master`) |
-| `AEGIS_MASTER_PORT` | `9000` | Master, Chunk, CLI | Control-plane TCP port |
-| `AEGIS_MR_PORT` | `9010` | MR Master, MR Worker, CLI | MapReduce Coordinator TCP port |
-| `AEGIS_DATA_DIR` | `./data` | Master, Chunk | Directory for WAL/ckpt or `.blk`/`.meta` chunks |
-| `AEGIS_NODE_ID` | `0` *(auto)* | Chunk, MR Worker | Numeric node ID (`1..N` in Compose) |
-| `AEGIS_CHUNK_PORT` | `9100` | Chunk | ChunkServer data TCP port |
-| `AEGIS_WORKER_PORT` | `9200` | MR Worker | MapReduce Worker shuffle/task port |
-| `AEGIS_CHUNK_SIZE` | `1048576` *(1 MiB)* | Master, CLI | Chunk split size in bytes |
-| `AEGIS_RF` | `3` | Master, CLI | Target replication factor |
-| `AEGIS_LOG_LEVEL` | `INFO` | All binaries | `DEBUG`, `INFO`, `WARN`, `ERR` |
+| `AEGIS_COORD_ADDR` | `localhost:50051` | Client | Coordinator gRPC address |
+| `AEGIS_CLIENT_ID` | `client-a` | Client | Unique client ID (used in conflict filenames) |
+| `AEGIS_DATA_DIR` | `./data` | Coord, Storage, Client | Directory for SQLite DBs / `objects/` / `cache/` + `pending/` |
+| `AEGIS_NODE_ID` | `storage-1` | Storage | Unique Storage Node ID |
+| `AEGIS_STORAGE_ADDR` | `storage-1:50061` | Storage | Advertised gRPC address for Coordinator |
+| `AEGIS_UI_PORT` | `8081` | Client / Coord | Localhost Web Dashboard HTTP port |
+| `AEGIS_CLIENT_TOKEN` | *(dev-only)* | Coord, Client | Bearer token required on gRPC calls (mandatory on AWS) |
+| `AEGIS_TLS_CERT` / `KEY` / `CA` | *(optional locally)* | Coord, Client | TLS certificate paths (mandatory on AWS EC2) |
 
 ---
 
-## 4. Multi-Node Cluster Boot (Docker Compose)
+## 4. Running the Local Docker Cluster & Chaos Lab
 
-### Start Default Cluster (1 Master + 4 Chunk/MR Nodes)
+### Boot Cluster (1 Coordinator + 3 Storage Nodes + 2 Clients)
 ```bash
-docker compose up --build -d
-docker compose ps
+docker compose -f deploy/docker-compose.yml up --build -d
+docker compose -f deploy/docker-compose.yml ps
 ```
 
-### Verify Cluster Health
-```bash
-docker compose exec cli aegis-cli cluster-status
-```
-Expected: 4 nodes in `ALIVE` state, `0` dead nodes, `0` pending heal tasks.
-
-### Scale Out Horizontally (Cloud Elasticity Test)
-```bash
-docker compose up -d --scale chunk=6
-docker compose exec cli aegis-cli cluster-status
-```
-Expected: 6 `ALIVE` nodes visible within 2 seconds without restarting `master`.
+Open Web Dashboards:
+- **Client A UI:** `http://localhost:8081` (Files, Sync Center, local cache/queue)
+- **Client B UI:** `http://localhost:8082`
+- **Coordinator Replica & Repair Map:** `http://localhost:8080`
 
 ---
 
-## 5. Chaos, Failure & Benchmark Verification Procedures
+## 5. Verification Procedures (6 Mandatory Demo Scenarios)
 
-### Test A — Node Crash & Self-Healing (`RF=3` Recovery)
+### Scenario 1 — Two Clients Sharing + Cache vs. Server Benchmark
 ```bash
-# 1. Generate 10 MiB test file & upload
-dd if=/dev/urandom of=/tmp/test10m.bin bs=1M count=10
-docker compose exec cli aegis-cli put /tmp/test10m.bin /datasets/test10m.bin --rf 3
+# Client A uploads 20 MiB test file
+dd if=/dev/urandom of=/tmp/demo20m.bin bs=1M count=20
+docker compose exec client-a aegis-client upload /tmp/demo20m.bin shared/demo20m.bin
 
-# 2. Verify stat shows 10/10 healthy chunks
-docker compose exec cli aegis-cli stat /datasets/test10m.bin
+# Client B downloads (cold -> fetches via Coordinator/Storage)
+time docker compose exec client-b aegis-client download shared/demo20m.bin /tmp/b_cold.bin
 
-# 3. Kill 1 ChunkServer abruptly
-docker compose kill chunk-2
+# Client B downloads again (warm -> served from local Venus cache)
+time docker compose exec client-b aegis-client download shared/demo20m.bin /tmp/b_warm.bin
 
-# 4. Watch healing complete within <= 15s
+sha256sum /tmp/demo20m.bin /tmp/b_cold.bin /tmp/b_warm.bin
+```
+
+### Scenario 2 — Real 300-Second (5-Minute) Disconnection
+```bash
+# 1. Pre-cache report.txt v1 on both Client A and Client B
+docker compose exec client-a aegis-client upload /tmp/report_v1.txt report.txt
+docker compose exec client-b aegis-client download report.txt /tmp/b_v1.txt
+
+# 2. Sever Client A's Docker network for 300 seconds (real network disconnect!)
+docker network disconnect aegisfs_net client-a
+sleep 6   # Ping times out -> Client A transitions to OFFLINE
+
+# 3. Verify Client A still reads cached report.txt AND queues offline changes
+docker compose exec client-a aegis-client download report.txt /tmp/a_cached.txt
+docker compose exec client-a aegis-client upload /tmp/report_a_edit.txt report.txt
+docker compose exec client-a aegis-client upload /tmp/offline_new.txt offline_notes.txt
+docker compose exec client-a aegis-client status   # Shows OFFLINE + 2 PENDING ops
+
+# 4. Restart Client A container while still offline -> verify PENDING queue survives!
+docker compose restart client-a
+docker compose exec client-a aegis-client status   # Still shows 2 PENDING ops
+```
+
+### Scenario 3 — Concurrent Edit Conflict + Reconnect Sync (at t >= 300s)
+```bash
+# While Client A is offline, online Client B updates report.txt -> commits v2
+docker compose exec client-b aegis-client upload /tmp/report_b_v2.txt report.txt
+
+# Wait until 300 seconds have elapsed, then reconnect Client A
+sleep 290
+docker network connect aegisfs_net client-a
+
+# Wait a few seconds for Ping -> ONLINE -> FIFO Sync
+sleep 6
+docker compose exec client-a aegis-client ls
+docker compose exec client-b aegis-client ls
+# Expected:
+#   - offline_notes.txt synced & visible on Client B!
+#   - report.txt remains v2 (Client B's version)
+#   - report.conflict-client-a-*.txt created & visible on both A and B!
+```
+
+### Scenario 4 — Storage Node Failure & `RF = 2` Self-Healing
+```bash
+# Kill storage-2 abruptly
+docker compose kill storage-2
+
+# Uncached client downloads file -> fails over cleanly to remaining replica
+docker compose exec client-b aegis-client download --no-cache shared/demo20m.bin /tmp/b_failover.bin
+sha256sum /tmp/demo20m.bin /tmp/b_failover.bin
+
+# Wait ~12s for 3 missed heartbeats (OFFLINE) + Repair Worker copying to storage-3
 sleep 15
-docker compose exec cli aegis-cli cluster-status
-docker compose exec cli aegis-cli stat /datasets/test10m.bin
-
-# 5. Download & verify byte-for-byte integrity
-docker compose exec cli aegis-cli get /datasets/test10m.bin /tmp/out10m.bin
-sha256sum /tmp/test10m.bin /tmp/out10m.bin
+# Check Coordinator /api/status or UI Replica Map -> RF=2 restored on storage-1 & storage-3!
 ```
 
-### Test B — Silent Disk Corruption (Bit-Rot Healing)
+### Scenario 5 — Idempotent Retries & Coordinator Restart Persistence
 ```bash
-# Corrupt 64 bytes of a stored chunk inside chunk-1 volume
-TARGET_BLK=$(docker compose exec chunk-1 sh -c 'ls /var/lib/aegis/chunks/*.blk | head -n 1')
-docker compose exec chunk-1 dd if=/dev/zero of="$TARGET_BLK" bs=1 count=64 seek=128 conv=notrunc
-
-# Either wait 30s for background scrubber OR trigger read immediately:
-docker compose exec cli aegis-cli get /datasets/test10m.bin /tmp/out_after_rot.bin
-sha256sum /tmp/test10m.bin /tmp/out_after_rot.bin
-
-# Check quarantine directory & logs to confirm bit-rot was caught and healed
-docker compose exec chunk-1 ls -la /var/lib/aegis/quarantine/
+docker compose restart coordinator
+docker compose exec client-b aegis-client ls   # All committed files & versions intact
 ```
 
-### Test C — MapReduce Speedup & Fault Tolerance
+### Scenario 6 — AWS EC2 Live Internet Run
 ```bash
-# Upload 50 MB text corpus & run 4-worker MapReduce
-docker compose exec cli aegis-cli put /tmp/corpus50m.txt /mr-in/corpus.txt
-time docker compose exec cli aegis-cli mr-run wordcount /mr-in/corpus.txt /mr-out/wc1 --reducers 2
-
-# Inspect output written back to AegisFS
-docker compose exec cli aegis-cli ls /mr-out/wc1
-docker compose exec cli aegis-cli get /mr-out/wc1/part-00000 /tmp/wc_part0.txt
-head -n 20 /tmp/wc_part0.txt
+# Run on Laptop A and Laptop B pointing to AWS EC2 Coordinator TLS endpoint:
+export AEGIS_COORD_ADDR="ec2-xx-xx-xx-xx.ap-southeast-1.compute.amazonaws.com:50051"
+export AEGIS_CLIENT_TOKEN="<team-token>"
+export AEGIS_TLS_CA="./deploy/aws/ca.crt"
+./bin/aegis-client daemon --ui-port 8081
 ```
-
----
-
-## 6. Common C Networking Pitfalls (Quick Troubleshooting)
-
-- **Server crashes silently when client disconnects mid-stream:** Missing `signal(SIGPIPE, SIG_IGN)` at daemon `main()` startup or `MSG_NOSIGNAL` in `send()`.
-- **`Address already in use` on rapid restart:** Ensure `setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, ...)` is called before `bind()`.
-- **Random garbage in structs or CRC mismatch across nodes:** Uninitialized padding bytes in structs (`memset(&req, 0, sizeof(req))` before populating fields!).
-- **Valgrind complains about reachable threads on exit:** Call `pool_destroy()` and `pthread_join()` on clean `SIGINT`/`SIGTERM` shutdown.
+Record measured RTT (`ms`), upload/download speed (`MB/s`), and EC2/EBS cost in `docs/09-presentation-and-demo.md`.

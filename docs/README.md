@@ -1,9 +1,9 @@
-# AegisFS — Engineering Documentation Hub
+# AegisFS 2.0 — Engineering Documentation Hub
 
-**Project:** AegisFS — Self-Healing Distributed Storage System  
-**Language & Stack:** C11, POSIX Threads (`pthreads`), TCP Sockets, Docker / Cloud VMs  
-**Context:** Distributed Systems Midterm Project (USTH)  
-**Team Size & Timeline:** 7 Engineers — 5 Days (Equal 14.28% Parallel Ownership)
+**Project:** AegisFS 2.0 — AFS-Inspired High-Availability Distributed Filesystem with Offline Synchronization  
+**Course:** `261ICT3012.L1` Midterm Group Project — Topic 6: *High-Availability Distributed Filesystem (AFS)* (USTH)  
+**Language & Stack:** Go, gRPC + Protocol Buffers, SQLite, HTML/JS (or React) Web Dashboard, Docker Compose, AWS EC2  
+**Team Size & Model:** 7 Engineers — Equal 14.28% Parallel Ownership (with Presentation Slides)
 
 ---
 
@@ -11,46 +11,33 @@
 
 | # | Document | Purpose | Audience |
 | :--- | :--- | :--- | :--- |
-| 01 | [01-overview.md](./01-overview.md) | Project vision, scope, 5-day goals, deliverables, and acceptance criteria | All 7 members & evaluators |
-| 02 | [02-system.md](./02-system.md) | System specification covering all 7 Distributed Systems pillars | All 7 members |
-| 03 | [03-architecture.md](./03-architecture.md) | C codebase structure, core structs, binary RPC wire protocol, storage & cloud topology | All 7 members |
-| 04 | [04-flow.md](./04-flow.md) | End-to-end execution flows & sequence diagrams (Write, Read, Self-Heal, MapReduce, Scale) | All 7 members |
-| 05 | [05-rules.md](./05-rules.md) | Git workflow, C11 coding rules, interface freeze, testing & PR gates, slide standards | All 7 members |
-| 06 | [06-tasks.md](./06-tasks.md) | Master 7-person parallel work split (14.28% each), 5-day schedule & slide matrix | All 7 members |
-| 07 | [07-protocol-and-contracts.md](./07-protocol-and-contracts.md) | Exact field-by-field binary RPC payload structs & header contracts | All 7 members |
-| 08 | [08-dev-setup-and-testing.md](./08-dev-setup-and-testing.md) | Environment setup, `Makefile` targets, Docker cluster boot & chaos test commands | All 7 members |
-| 09 | [09-presentation-and-demo.md](./09-presentation-and-demo.md) | 16-slide deck blueprint, live demo terminal script & Q&A preparation | All 7 members |
+| 01 | [01-overview.md](./01-overview.md) | Vision, official course requirements, `AegisFS-2.docx` scope, and 6 verification scenarios | All 7 members & evaluators |
+| 02 | [02-system.md](./02-system.md) | AFS architecture (Vice/Venus, whole-file caching, callbacks, session semantics), Coda-style 5-min offline sync, `RF=2` self-healing & cloud design | All 7 members |
+| 03 | [03-architecture.md](./03-architecture.md) | Go repository layout, module ownership, SQLite schemas, storage disk layout, Web UI, Docker & AWS EC2 topology | All 7 members |
+| 04 | [04-flow.md](./04-flow.md) | End-to-end flows & Mermaid diagrams (Upload/Download, Callback Break, 300s Offline/Reconnect Sync, Conflict Handling, `RF=2` Self-Healing) | All 7 members |
+| 05 | [05-rules.md](./05-rules.md) | `.proto` contract freeze, Go coding standards, Git workflow, SQLite transaction safety, testing gates & slide rules | All 7 members |
+| 06 | [06-tasks.md](./06-tasks.md) | Master 7-person parallel work split (14.28% each), 6-milestone integration schedule & 16-slide allocation | All 7 members |
+| 07 | [07-protocol-and-contracts.md](./07-protocol-and-contracts.md) | Full `aegisfs.proto` service & message contracts (Coordinator, Storage, Callback streaming, Heartbeats) | All 7 members |
+| 08 | [08-dev-setup-and-testing.md](./08-dev-setup-and-testing.md) | Go/Protoc/Docker/AWS setup, build targets, 300s disconnect test, chaos kill & 6-scenario verification runbook | All 7 members |
+| 09 | [09-presentation-and-demo.md](./09-presentation-and-demo.md) | 16-slide blueprint for all 7 speakers, live demo script (including 5-min offline & self-heal) & instructor Q&A prep | All 7 members |
 
 ### Individual Role Playbooks (`docs/tasks/`)
 
-Each member has an autonomous execution spec detailing owned files, interfaces, tests, Day 1–5 checklist, and presentation slides:
+Each member owns an equal **14.28%** slice covering implementation, unit/integration tests, and presentation slides:
 
-1. **Person 1:** [Core Protocol, Networking & Communication](./tasks/person-1-communication.md) *(14.28%)*
-2. **Person 2:** [Master Metadata & Namespace Scalability](./tasks/person-2-master-metadata.md) *(14.28%)*
-3. **Person 3:** [ChunkServer Storage & Integrity Engine](./tasks/person-3-storage-engine.md) *(14.28%)*
-4. **Person 4:** [Consistency, Replication & Quorum Manager](./tasks/person-4-consistency.md) *(14.28%)*
-5. **Person 5:** [Heartbeat, Failure Detection & Self-Healing](./tasks/person-5-self-healing.md) *(14.28%)*
-6. **Person 6:** [Parallel Computing & MapReduce Engine](./tasks/person-6-mapreduce.md) *(14.28%)*
-7. **Person 7:** [Client CLI, Cloud Orchestration & QA Lead](./tasks/person-7-cloud-client-qa.md) *(14.28%)*
-
----
-
-## 5-Day Execution Rhythm at a Glance
-
-```text
-Day 1 (AM) : [ALL 7] Freeze shared headers (aegis_types.h, aegis_proto.h) & Makefile
-Day 1 (PM) : [PARALLEL] Scaffold modules + standalone unit tests against mocks
-Day 2      : [PARALLEL] Core C implementation; P1 delivers libaegis_common by 14:00
-Day 3      : [INTEGRATE] Milestone 1 — Master + ChunkServer + CLI put/get/ls in Docker
-Day 4      : [INTEGRATE] Milestone 2 — Replication + Self-Healing + MapReduce + Chaos Tests
-Day 5      : [FINALIZE] ASan/Valgrind verification, benchmarks, slide assembly & 2 rehearsals
-```
+1. **Person 1:** [gRPC / Protobuf Contracts, Transport & Auth](./tasks/person-1-grpc-contracts.md) *(14.28%)*
+2. **Person 2:** [Vice Coordinator, SQLite Metadata & Conflict Engine](./tasks/person-2-coordinator-metadata.md) *(14.28%)*
+3. **Person 3:** [AFS Callback Streaming & Coordinator Sync API](./tasks/person-3-afs-callbacks.md) *(14.28%)*
+4. **Person 4:** [Venus Client Cache & Online/Offline State Machine](./tasks/person-4-client-cache.md) *(14.28%)*
+5. **Person 5:** [Venus Offline Queue, Reconnect Sync & CLI](./tasks/person-5-offline-sync.md) *(14.28%)*
+6. **Person 6:** [Storage Nodes, RF=2 Replication & Self-Healing](./tasks/person-6-storage-healing.md) *(14.28%)*
+7. **Person 7:** [Web Dashboard, Docker Chaos Lab, AWS & QA Lead](./tasks/person-7-ui-cloud-qa.md) *(14.28%)*
 
 ---
 
-## Quick Start for Any Team Member
+## Core References
 
-1. Read [01-overview.md](./01-overview.md) and [05-rules.md](./05-rules.md) first (15 minutes).
-2. Review [03-architecture.md](./03-architecture.md) to understand the frozen headers and binary RPC contract.
-3. Open your dedicated playbook in `docs/tasks/` and create your feature branch (`feat/p<N>-<topic>`).
-4. Never break the shared header contract without a team-wide announcement and PR approval.
+- **Official Topic 6 Spec:** At least 2 clients sharing files through a node server, upload/download, continues operating during a 5-minute (300s) server disconnection and syncs upon reconnect, RPC-based communication.
+- **Lecturer Reference (AFS):** GeeksforGeeks — *Andrew File System (AFS)* (`https://www.geeksforgeeks.org/operating-systems/andrew-file-system/`): Vice/Venus split, whole-file caching, callback promises & callback breaks, session (close-to-open) semantics.
+- **Offline Sync Reference:** Kistler & Satyanarayanan, *Disconnected Operation in the Coda File System* (`https://doi.org/10.1145/121132.121166`).
+- **Project Design Baseline:** `AegisFS-2.docx` (Roadmaps 1–6, Scope Freeze & 6 Demo Scenarios).

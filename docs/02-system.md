@@ -1,123 +1,80 @@
-# 02 — System Design & Distributed Systems Pillars
+# 02 — System Design: AFS Foundations, Offline Sync & High Availability
 
-This document specifies how **AegisFS** addresses each of the **7 required Distributed Systems pillars** from `TODO.md`, including design choices, trade-offs, quantitative parameters, and failure modes.
-
----
-
-## 1. Distributed File System (DFS)
-
-AegisFS separates **control-plane metadata** from **data-plane byte storage**, following the GFS/HDFS architectural paradigm:
-
-- **Namespace & File-to-Chunk Mapping (Master):**
-  - Files are logical paths (e.g., `/datasets/logs.txt`) partitioned into fixed-size chunks (`CHUNK_SIZE = 1 MB` default in dev/demo; configurable via `AEGIS_CHUNK_SIZE`).
-  - Each chunk has a globally unique `uint64_t chunk_id` and `uint64_t version`.
-  - Master stores the directory tree, file sizes, chunk list, and live ChunkServer locations in RAM backed by an append-only **Write-Ahead Log (WAL)** (`master.wal`) + periodic checkpoint (`master.ckpt`).
-- **Chunk Storage (ChunkServers):**
-  - Each ChunkServer stores raw chunks as local files under `<data_dir>/chunks/<chunk_id>.blk` paired with a metadata sidecar `<chunk_id>.meta` (containing `chunk_id`, `version`, `size`, `crc32`).
-- **Direct Data Path:**
-  - Clients ask Master *where* chunks live (`OP_GET_FILE_LOCATIONS` / `OP_ALLOC_CHUNK`), then stream chunk payloads directly to/from ChunkServers. The Master is never a data bottleneck.
+This document explains how **AegisFS 2.0** combines the **Andrew File System (AFS)** design (from the course reference), **Coda-inspired disconnected operation**, and **cloud-ready storage replication**.
 
 ---
 
-## 2. Scalability
+## 1. Applying AFS Principles (Lecturer Reference Alignment)
 
-AegisFS achieves both **capacity scalability** and **throughput scalability**:
+Traditional AFS scales by moving caching and file operations onto clients while keeping the server authoritative on metadata and invalidations. AegisFS 2.0 implements these four AFS concepts at the application layer (no kernel module or OpenAFS installation required):
 
-| Dimension | Mechanism in AegisFS | Quantitative Target |
+| AFS Concept | Classic AFS Definition | AegisFS 2.0 Implementation |
 | :--- | :--- | :--- |
-| **Horizontal Storage Scale-Out** | New ChunkServers register dynamically via `OP_REGISTER_NODE` and immediately join the allocation pool without restarting Master or Client. | Seamless scaling from 3 to 16+ nodes in Docker/Cloud |
-| **Control-Plane Offload** | Master handles lightweight metadata RPCs (~100 bytes each); bulk MBs flow directly Client <-> ChunkServer. | Master handles >5,000 metadata ops/sec |
-| **Chunk Placement & Rebalancing** | Allocator selects target ChunkServers by **lowest disk utilization + distinct host/rack** round-robin, avoiding hotspots. | Utilization skew across nodes <= 15% |
-| **Concurrency Scaling** | Every server daemon uses a fixed-size `pthread` worker pool (`threadpool.c`) decoupled from socket accept loops. | Configurable `AEGIS_THREADS` (default 8 per node) |
+| **Vice (Server Tier)** | Dedicated file servers holding authoritative files, metadata, and namespace | **Coordinator** (metadata, versions, callback registry, repair orchestration) + **3 Storage Nodes** (persistent file data) |
+| **Venus (Client Tier)** | User-space agent on each workstation managing local disk cache & RPCs | **Client Agent** (`cache/`, `pending/`, `local.db`, CLI + localhost Dashboard API) |
+| **Whole-File Caching** | Fetch the *entire file* on open/download rather than individual blocks; serve reads/writes locally | Client downloads full file (<= 50 MiB demo limit), verifies SHA-256, stores in `cache/<file_id>`, and serves subsequent reads locally without network round-trips |
+| **Callback Promises & Breaks** | Server promises to notify clients if a cached file changes; on mutation, server breaks callbacks to invalidate stale caches | `WatchEvents` **gRPC server streaming**: when a client commits a new version, Coordinator pushes `FILE_UPDATED` invalidation to other connected clients. If stream drops, clients fall back to `GetFileVersion` polling every **5s** and upon reconnect |
+| **Session (Close-to-Open) Semantics** | Local edits are private until closed/flushed; other clients see updates only after commit completes | Users edit files locally in external editors and commit/upload via Client Agent. Changes become visible globally only after atomic Coordinator commit (`version` increment) |
 
 ---
 
-## 3. Consistency
+## 2. Offline Operation & Synchronization (Coda-Inspired 5-Minute Survival)
 
-AegisFS enforces **Strong Chunk-Level Write Consistency** and **Stale-Replica Protection**:
+To satisfy the requirement *"still work under condition of losing connection to server in 5 min then being reconnected after that"*:
 
-- **Replication Factor (`RF`):** Default `RF = 3` (configurable for small clusters; minimum `RF = 1` allowed in degraded mode).
-- **Write Quorum (`W`) & Read Guarantee:**
-  - Every chunk write targets `N = 3` replicas via parallel fan-out or primary-coordinated pipeline.
-  - A write succeeds **only when `W >= 2` (majority quorum)** replicas acknowledge durable fsync + CRC32 verification.
-  - If `< W` ACKs arrive within timeout, Master aborts the chunk allocation and Client retries on a fresh set of healthy nodes.
-- **Monotonic Chunk Versioning:**
-  - Each chunk has a `uint64_t version` incremented by Master on every mutation/overwrite (`OP_ALLOC_CHUNK` / `OP_OPEN_WRITE`).
-  - On ChunkServer restart or network partition heal, if a node reports a chunk with `reported_version < master_version`, Master immediately marks that local copy **STALE** and instructs the node to delete it (`OP_DELETE_CHUNK`), then triggers replication from an up-to-date replica.
-- **Per-File Write Leases (Mutual Exclusion):**
-  - Master maintains a lease table (`file_path -> client_id, expires_at`). Concurrent writers to the same file receive `ERR_FILE_LOCKED` (with backoff retry), preventing interleaved or split-brain writes.
-- **Read-Repair on Mismatch:**
-  - If a Client reads a chunk whose CRC32 fails or whose version mismatches Master metadata, Client fails over to the next replica in the location list and notifies Master (`OP_REPORT_CORRUPT`) so the bad replica is queued for self-healing.
+### 2.1 Real Connectivity State Machine (No Fake Toggles)
+- Client Agent sends `Ping` RPC to Coordinator every **3–5 seconds** with a short RPC deadline (e.g., `2s`).
+- Consecutive RPC timeout/transport failure transitions Client state from **`ONLINE`** -> **`OFFLINE`**.
+- Successful `Ping` transitions **`OFFLINE`** -> **`ONLINE`** and immediately triggers the **Reconnect Sync Loop**.
 
----
+### 2.2 Behavior While `ONLINE` vs. `OFFLINE`
 
-## 4. Fault Tolerance & Self-Healing
+| Action | When `ONLINE` | When `OFFLINE` (up to & beyond 300s) |
+| :--- | :--- | :--- |
+| **Read / Download** | Serve from `cache/` if callback valid & version matches; otherwise stream from Storage via Coordinator, verify SHA-256, update `cache/` | Serve directly from `cache/` (or latest local `pending/` copy). UI tags cached files as **`STALE_UNVERIFIED` ("may be outdated")** since server callbacks cannot arrive. Uncached files cleanly report **`UNAVAILABLE_OFFLINE`** |
+| **Create / Upload / Edit** | Stream directly to Coordinator -> 2 Storage Nodes -> update `cache/` with `SYNCED` status | Write new/edited bytes into `pending/<op_id>`, record operation (`file_id`, `base_version`, `operation_id`, `sha256`) in SQLite `local.db`, mark status **`PENDING`** |
+| **App Restart While Offline** | Resumes normal cache | Both `pending/` files and SQLite queue survive restarts untouched |
 
-AegisFS is built around the assumption that **node crashes, network partitions, and disk corruption are normal events**:
+### 2.3 Reconnect Synchronization & Safety Invariants
+1. **Strict Ordering & Single In-Flight per File:** Queued operations replay sequentially in creation order; only one pending edit per file is kept/coalesced or queued cleanly without mutating an actively transmitting operation.
+2. **Safety-First Queue Deletion:** Client **MUST NOT** delete `pending/<op_id>` or mark `SYNCED` until Coordinator confirms durable commit.
+3. **Idempotency (`operation_id`):** Every upload/update generates a unique UUID `operation_id`. If a network blip causes a client retry after Coordinator already committed, Coordinator detects `operation_id` in its `operations` table and returns the prior committed result without creating duplicate versions.
 
-### 4.1 Failure Detection (Heartbeat Protocol)
-- Every ChunkServer sends `OP_HEARTBEAT` every **`HEARTBEAT_INTERVAL_SEC = 2s`** containing:
-  - `node_id`, `free_bytes`, `used_bytes`, `active_connections`, `cpu_load`, and `chunk_count`.
-- Master's `health_monitor` thread scans the node table every `1s`:
-  - `> 4s` without heartbeat -> Node marked **`SUSPECT`** (excluded from new write allocations).
-  - `> 6s` without heartbeat -> Node marked **`DEAD`**.
-
-### 4.2 Autonomous Self-Healing Loop
-1. **Under-Replication Detection:** When a node transitions to `DEAD`, Master scans its chunk index, removes the dead node from replica lists, and enqueues every chunk with `live_replicas < RF` into the **Healing Priority Queue** (prioritizing chunks with fewest remaining replicas—`RF=1` before `RF=2`).
-2. **Peer-to-Peer Re-Replication:** Master selects:
-   - `source_node` (a live replica with valid latest version), and
-   - `target_node` (a live healthy node not currently holding that chunk, with most free space).
-   Master sends `OP_REPLICATE_CHUNK(chunk_id, version, source_addr)` to `target_node` (or `OP_PUSH_CHUNK` to `source_node`).
-3. **Verification & Commit:** `target_node` pulls the chunk, verifies CRC32, persists atomically, and reports `OP_CHUNK_REPORT` to Master. Master updates metadata to restore `RF = 3`.
-4. **Bit-Rot / Silent Corruption Healing:** ChunkServers run a periodic background **Scrubber Thread** (every `30s`) recomputing CRC32 on stored `.blk` files against `.meta`. On mismatch, the ChunkServer quarantines the file and alerts Master (`OP_REPORT_CORRUPT`), triggering immediate re-replication from a healthy replica.
-5. **Master Crash Recovery:** Master appends every metadata mutation (`CREATE`, `COMMIT_CHUNK`, `DELETE`, `RENAME`) to `master.wal` with `fsync`. On restart, Master replays `master.ckpt` + `master.wal` and reconciles live chunk locations from incoming ChunkServer startup block reports (`OP_FULL_CHUNK_REPORT`).
+### 2.4 Version-Based Conflict Resolution (Zero Silent Overwrite)
+- Every file carries a monotonic integer `version` (`v1, v2, ...`).
+- When Client A edits `report.txt` offline, it records `base_version = 1`.
+- Meanwhile, online Client B commits an update, advancing `report.txt` on Coordinator to `version = 2`.
+- When Client A reconnects and submits `(file=report.txt, base_version=1)`:
+  - Inside a single **SQLite transaction**, Coordinator compares `base_version == current_version` (`1 != 2`).
+  - **Conflict Detected:** Coordinator **keeps `v2`** as the primary `report.txt` AND saves Client A's upload as a separate conflict file (`report.conflict-A-<ts>.txt`, status **`CONFLICT`**), recording an event so both versions are preserved and visible in the Dashboard. No complex auto-merge is attempted.
 
 ---
 
-## 5. Communication
+## 3. High Availability, Replication (`RF = 2`) & Self-Healing
 
-All inter-node communication uses a clean, deterministic **Binary TCP RPC Protocol** (`libaegis_common`):
+AegisFS 2.0 protects against storage node crashes and silent disk corruption:
 
-- **Why Binary TCP over HTTP/JSON in C?**
-  - Zero external parser dependencies (`cJSON`/`libcurl` not needed).
-  - Fixed 32-byte network-byte-order header enables exact `read_exact()` framing and low-overhead streaming of multi-megabyte chunks.
-- **Framing Guarantees:**
-  - Every frame starts with magic bytes `0x41454753` (`"AEGS"`), protocol version `1`, `msg_type`, `request_id`, `status_code`, `payload_len`, and `header_crc32` / `payload_crc32`.
-- **Reliability & Timeouts:**
-  - `SO_RCVTIMEO` and `SO_SNDTIMEO` configured on all sockets (default `5000 ms`) so hung TCP peers never freeze worker threads.
-  - Automatic `EINTR` handling and short-read/short-write loop wrappers (`net_send_all`, `net_recv_all`).
-- **Concurrency:**
-  - Servers run an accept loop handing connected file descriptors to a lock-protected ring-buffer **Thread Pool** (`pthread_mutex_t` + `pthread_cond_t`).
-
----
-
-## 6. Parallel Computing & MapReduce
-
-AegisFS integrates an **in-cluster MapReduce Framework** designed to compute directly over DFS chunks without copying entire datasets to a single client:
-
-- **Execution Model:**
-  - **MapReduce Coordinator (`mr_master`)** queries AegisFS Master for the chunk locations of the input file(s).
-  - **Data-Locality Scheduling:** Each `chunk_id` becomes one **Map Task**. Coordinator prefers assigning Map Task `i` to the `mr_worker` co-located on the same host/container as one of `chunk_id`'s healthy replicas (`LOCALITY_EXACT`), falling back to cross-node fetch (`LOCALITY_RACK/ANY`) only if local workers are busy.
-  - **Parallel Map Phase:** Workers execute the Map function concurrently (using multi-threaded/multi-worker parallelism), writing intermediate `(key, value)` pairs partitioned into `R` buckets via `hash(key) % R`.
-  - **Shuffle & Sort:** Reduce tasks pull partition `r` from all Map workers, sort keys in memory (qsort / merge), and group values by key.
-  - **Parallel Reduce Phase & DFS Output:** Reducers aggregate grouped values and write final output `/mr-out/<job_id>/part-0000r` directly back into AegisFS with `RF=3`.
-- **Fault Tolerance in MapReduce:**
-  - If a Map or Reduce worker misses heartbeats during a job (`> 8s`), Coordinator re-queues its in-flight task to another healthy worker (speculative / retry execution).
-- **Built-In Demo Workloads:**
-  - `wordcount`: Distributed word frequency count across large text corpora.
-  - `logstats`: Distributed HTTP/system log level & status code aggregation.
+- **Whole-File Replication (`RF = 2`) across 3 Storage Nodes:**
+  - Every committed version of a file (`<file_id>_v<version>`) is persisted on **2 distinct Storage Nodes** before Coordinator commits metadata and returns success to the uploading client.
+  - Both Storage Nodes verify the incoming stream's **SHA-256** digest and persist atomically (`write temp -> fsync -> rename`) before acknowledging.
+- **Heartbeat & Failure Detection:**
+  - Each Storage Node sends `StorageHeartbeat` every **3 seconds** to Coordinator (`node_id`, `free_bytes`, `disk_status`).
+  - After **3 missed heartbeats (~9–10 seconds)**, Coordinator marks the node **`OFFLINE`**.
+- **Read Failover:**
+  - On `DownloadFile`, if the primary Storage Node times out or returns bytes failing **SHA-256** verification, Coordinator/Client transparently fails over to the **2nd healthy replica**.
+- **Autonomous Self-Healing Worker:**
+  - A background worker on Coordinator scans periodically for committed files whose `healthy_replica_count < RF (2)`.
+  - If 1 healthy replica remains and a 3rd healthy Storage Node does not yet hold that file version, Coordinator copies the file from the healthy replica to the 3rd node, verifies **SHA-256**, and atomically updates the `replicas` table in SQLite.
+  - If `< 2` healthy Storage Nodes exist in the entire cluster, the file is marked **`DEGRADED`** in metadata and surfaced on the Dashboard until a node joins/recovers.
+  - When an offline Storage Node rejoins, it reconciles its stored file IDs against Coordinator metadata, pruning obsolete/deleted files.
 
 ---
 
-## 7. Cloud Computing
+## 4. Security, Cloud Topology & Known Trade-Offs
 
-AegisFS is engineered to run identically in **local multi-container clusters** and on **cloud VMs / container platforms**:
-
-- **Container-Native Architecture:**
-  - Lightweight Alpine/Debian-slim multi-stage `Dockerfile` producing small static/minimal binaries (`aegis-master`, `aegis-chunk`, `aegis-mr-worker`, `aegis-cli`).
-  - Environment-variable configuration (`AEGIS_MASTER_HOST`, `AEGIS_MASTER_PORT`, `AEGIS_DATA_DIR`, `AEGIS_NODE_ID`, `AEGIS_RF`) following 12-Factor App principles.
-- **Horizontal Cloud Topology (`docker-compose.yml`):**
-  - Default cluster: `1 Master` + `4 ChunkServer+MRWorker nodes` on an isolated overlay/bridge network, with persistent Docker volumes per node.
-  - Scale-out command: `docker compose up -d --scale chunk=6` (or launching additional cloud VM instances pointing to `AEGIS_MASTER_HOST`).
-- **Cloud Deployment Support:**
-  - Includes `deploy/cloud-deploy.sh` (automated build, push/deploy over SSH or Docker Compose across cloud VMs such as AWS EC2 / GCP Compute Engine) and healthcheck probes for container orchestration.
+- **Cloud Transport Security:** On AWS EC2, gRPC traffic between Clients and Coordinator uses **TLS** plus a **shared client bearer token** in gRPC metadata; Storage Nodes sit inside a private VPC subnet reachable only by Coordinator via AWS Security Groups.
+- **Documented System Limitations (Honesty in Design):**
+  - Uncached files cannot be downloaded while `OFFLINE`.
+  - Coordinator is a single control-plane instance backed by SQLite (high availability applies to Storage Nodes and offline Client availability; multi-Coordinator Raft is Future Work).
+  - Losing both replicas of an `RF = 2` file simultaneously makes recovery impossible.
+  - Running multiple Docker containers on a single EC2 VM proves *process* fault tolerance, whereas multi-EC2 deployment proves *machine* fault tolerance.
