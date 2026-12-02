@@ -1,25 +1,26 @@
-# AGENTS.md — AegisFS Coding Agent Instructions
+# AGENTS.md — AegisFS 2.0 Coding Agent Instructions
 
 ## Mandatory Standard
 
 Before implementing, modifying, debugging, refactoring, testing, or reviewing any source code in this repository, you **MUST** read and apply [`.agents/skills/aegisfs-code-standard/SKILL.md`](.agents/skills/aegisfs-code-standard/SKILL.md).
 
-`SKILL.md` is the **single source of truth** for AegisFS engineering standards. Do not duplicate or diverge from it.
+`SKILL.md` is the **single source of truth** for AegisFS 2.0 engineering standards. Do not duplicate or diverge from it.
 
-## Confirmed Repository Baseline
+## Confirmed Repository Baseline (AegisFS 2.0)
 
-- **Stack:** Pure **C11** (`-std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pedantic -pthread -Iinclude`), POSIX Threads (`pthreads`), BSD/POSIX TCP sockets, custom 32-byte big-endian binary RPC, `Makefile`, and Docker / Docker Compose. Zero external C runtime dependencies.
-- **Specifications:** Follow [`docs/03-architecture.md`](docs/03-architecture.md), [`docs/05-rules.md`](docs/05-rules.md), [`docs/07-protocol-and-contracts.md`](docs/07-protocol-and-contracts.md), and role ownership in [`docs/06-tasks.md`](docs/06-tasks.md).
-- **Current Stage:** Engineering docs and specs are committed; C source modules, `Makefile`, Docker files, and tests are planned across 7 parallel owners. Do not invent unconfirmed stacks or out-of-scope features (Raft multi-master, FUSE, TLS/Kerberos, `.so` plugins, erasure coding).
+- **Stack:** **Go (`>= 1.22`)**, **gRPC + Protocol Buffers** (`proto/aegisfs.proto`, `gen/aegisfspb/`), **SQLite** (WAL mode for `coordinator.db` and client `local.db`), **SHA-256** checksums, **HTML/JS (or React)** localhost Web Dashboard, **Makefile**, **Docker Compose**, and **AWS EC2**.
+- **Specifications:** Follow [`docs/03-architecture.md`](docs/03-architecture.md), [`docs/05-rules.md`](docs/05-rules.md), [`docs/07-protocol-and-contracts.md`](docs/07-protocol-and-contracts.md), [`docs/08-dev-setup-and-testing.md`](docs/08-dev-setup-and-testing.md), and 7-person parallel ownership in [`docs/06-tasks.md`](docs/06-tasks.md).
+- **Domain Model:** AFS-inspired distributed filesystem (Venus Client Agent + Vice Coordinator + 3 Storage Nodes with whole-file `RF=2` replication) plus Coda-style 300-second offline operation and reconnect synchronization.
+- **Out-of-Scope (Do NOT Implement):** Multi-Coordinator Raft/Paxos consensus, FUSE kernel mount, Kubernetes, MapReduce compute framework, or automatic text diff/merge on conflicts.
 
 ## Non-Negotiable Rules
 
-1. **Simple, Explicit, Complete, Consistent:** Write the simplest correct, complete, human-readable C11 code. Never ship hardcoded fake data, production mocks, stub handlers, or unresolved `TODO`s for required behavior.
-2. **Minimal Files, Abstractions & Dependencies:** Follow the file layout in `docs/03-architecture.md`. Do not add files, wrapper layers, speculative abstractions, or third-party libraries without clear technical necessity.
-3. **Respect Frozen Contracts & Ownership:** Never modify shared headers (`include/*.h`), binary wire structs/opcodes, or another engineer's owned files unilaterally. Post-freeze contract edits require team agreement and a `[CONTRACT]` PR.
-4. **C11 Safety, Concurrency & Integrity:**
-   - Compile with zero warnings under `-Werror` and zero leaks/UB under ASan/UBSan or Valgrind.
-   - Release all heap memory, FDs, and locks on every error path (single `cleanup:` goto pattern).
-   - Never hold a mutex across network or disk blocking I/O. Follow Master lock order: `namespace_lock` -> `node_table_lock` -> `lease_lock` -> `heal_queue_lock`.
-   - Enforce CRC32 checks, monotonic chunk versions, and quorum/atomic persistence (`tmp -> fsync -> rename`) per milestone.
-5. **Honest Verification & Git Hygiene:** Never claim a build or test passed without running it. Never push directly to `main`, force push, revert teammates' work, refactor unrelated code, or commit secrets or build artifacts.
+1. **Simple, Explicit, Complete, Consistent:** Write clear, idiomatic, complete Go code. Never ship hardcoded fake data, fake UI "toggle offline" buttons, stub RPC handlers, or unresolved `TODO`s for required behavior.
+2. **Minimal Files, Abstractions & Dependencies:** Follow the repository layout in `docs/03-architecture.md`. Do not add speculative abstractions, extra microservices, or unapproved third-party dependencies.
+3. **Respect Frozen Contracts & Ownership:** Never modify `proto/aegisfs.proto`, `gen/aegisfspb/*`, or another engineer's owned files unilaterally. Post-freeze `.proto` edits require team approval and a `[CONTRACT]` PR.
+4. **Go Safety, Concurrency & Data Integrity:**
+   - Pass `gofmt -l .`, `go vet ./...`, and `go test -race ./...` with zero warnings or data races.
+   - Check every `error` explicitly, apply bounded RPC `context.WithTimeout` deadlines, and cancel/wait cleanly on background goroutines via `ctx.Done()`.
+   - Run metadata version checks, `operation_id` deduplication, and replica commits inside atomic SQLite `BEGIN IMMEDIATE` transactions; store files on Storage Nodes strictly by `<file_id>_v<version>.dat` using `tmp -> fsync -> SHA-256 verify -> rename`.
+   - Never delete `pending/` queue items before Coordinator confirms commit/conflict, and preserve conflicting edits as `<name>.conflict-<client>-<ts>.<ext>`.
+5. **Honest Verification & Git Hygiene:** Never claim tests or chaos scenarios passed without running them. Never push directly to `main`, force push, revert teammates' work, refactor unrelated code, or commit secrets/TLS private keys/build artifacts.

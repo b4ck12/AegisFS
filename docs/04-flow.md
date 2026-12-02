@@ -1,177 +1,145 @@
 # 04 — End-to-End System Flows
 
-This document defines the runtime interaction sequences across all components so every developer understands how their module integrates with peers.
+This document defines the exact runtime flows across **Venus Client Agents**, the **Vice Coordinator**, and **3 Storage Nodes**, aligning directly with AFS semantics, 5-minute offline resilience, and `RF=2` self-healing.
 
 ---
 
-## 1. File Write Flow (Chunking, Versioning & Quorum Replication)
+## 1. Online Upload & Whole-File Replication (`RF = 2`)
 
-**Goal:** Upload a local file safely with `RF = 3` and write quorum `W >= 2`, ensuring zero partial-chunk corruption.
+**Goal:** Client A uploads/updates a file (`<= 50 MiB`); Coordinator writes atomically to 2 of 3 Storage Nodes, commits metadata in SQLite, and breaks callbacks on Client B.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as Client CLI/SDK (P7/P4)
-    participant M as Master (P2/P4)
-    participant CS1 as ChunkServer 1 (P3)
-    participant CS2 as ChunkServer 2 (P3)
-    participant CS3 as ChunkServer 3 (P3)
+    participant CA as Client A (Venus)
+    participant CO as Coordinator (Vice)
+    participant S1 as Storage 1
+    participant S2 as Storage 2
+    participant CB as Client B (Venus)
 
-    C->>M: OP_CREATE_FILE(path, file_size, RF=3)
-    M->>M: Check namespace & acquire write lease (P4)
-    M-->>C: OK (lease_id)
+    CA->>CO: gRPC UploadFile(name, base_version, op_id, sha256, bytes)
+    CO->>CO: Check op_id dedup & base_version in SQLite tx
+    CO->>CO: Pick 2 ONLINE Storage Nodes (S1, S2)
+    par Replicate Whole File (RF=2)
+        CO->>S1: PutFile(file_id_vN, sha256, bytes)
+        CO->>S2: PutFile(file_id_vN, sha256, bytes)
+    end
+    S1->>S1: Write tmp -> fsync -> verify SHA-256 -> rename
+    S2->>S2: Write tmp -> fsync -> verify SHA-256 -> rename
+    S1-->>CO: ACK (OK)
+    S2-->>CO: ACK (OK)
 
-    loop For each chunk index (0 .. N-1)
-        C->>M: OP_ALLOC_CHUNK(path, chunk_idx)
-        M->>M: Select 3 healthy nodes via Allocator (P2), bump version=v1
-        M-->>C: chunk_id, version=v1, [CS1, CS2, CS3]
+    CO->>CO: SQLite Tx Commit (files + replicas + operations)
+    CO-->>CA: COMMITTED (file_id, new_version, sha256)
+    CA->>CA: Save file to cache/ & update local.db (VALID)
 
-        C->>C: Compute chunk CRC32 (P1)
-        par Parallel Fan-Out Write (P4)
-            C->>CS1: OP_PUT_CHUNK(chunk_id, v1, crc32, bytes)
-            C->>CS2: OP_PUT_CHUNK(chunk_id, v1, crc32, bytes)
-            C->>CS3: OP_PUT_CHUNK(chunk_id, v1, crc32, bytes)
+    Note over CO,CB: AFS Callback Break
+    CO-->>CB: WatchEvents Stream -> FILE_UPDATED(file_id, new_version)
+    CB->>CB: Mark cached_files[file_id] = INVALIDATED
+```
+
+---
+
+## 2. Whole-File Caching, Callback Validation & Failover Download
+
+**Goal:** Client B serves valid cached files instantaneously; when cache is missing or invalidated, it downloads via RPC with automatic replica failover.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CB as Client B (Venus)
+    participant CO as Coordinator (Vice)
+    participant S1 as Storage 1 (Primary)
+    participant S2 as Storage 2 (Replica 2)
+
+    CB->>CB: Check local.db cache_state for report.txt
+    alt Cache state == VALID & SHA-256 matches
+        CB-->>CB: Serve directly from cache/<file_id> (0 network calls!)
+    else Cache missing OR INVALIDATED
+        CB->>CO: gRPC DownloadFile(name)
+        CO->>S1: GetFile(file_id_vN)
+        alt S1 returns valid bytes matching SHA-256
+            S1-->>CO: Stream bytes
+            CO-->>CB: Stream bytes + version + sha256
+        else S1 timeout or SHA-256 mismatch
+            CO->>S2: Failover GetFile(file_id_vN)
+            S2-->>CO: Verified bytes
+            CO-->>CB: Stream bytes + version + sha256
+            Note over CO: Queue repair check for corrupted/missing S1 replica
         end
-
-        CS1->>CS1: Verify CRC32 -> write tmp -> fsync -> rename (P3)
-        CS2->>CS2: Verify CRC32 -> write tmp -> fsync -> rename (P3)
-        CS3--xC: (Example: Timeout or failure on 1 node)
-
-        CS1-->>C: ACK (OK)
-        CS2-->>C: ACK (OK)
-
-        Note over C: Received 2/3 ACKs >= WRITE_QUORUM (W=2)
-        C->>M: OP_COMMIT_CHUNK(chunk_id, v1, size, crc32, [CS1, CS2])
-        M->>M: Append to master.wal + fsync (P2)
-        Note over M: If CS3 missed write, chunk marked under-replicated (2 < RF=3) for P5 Self-Healer
-        M-->>C: OK
+        CB->>CB: Verify SHA-256 -> write cache/ -> state = VALID
     end
 ```
 
 ---
 
-## 2. File Read Flow (Locality, Integrity & Read-Repair Failover)
+## 3. 5-Minute (300s) Disconnection & Reconnect Conflict Sync
 
-**Goal:** Read chunks accurately even if a replica is offline or silently corrupted on disk.
+**Goal:** Client A loses connection to Coordinator for 300 seconds, keeps working offline, and safely resolves conflicts upon reconnect.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as Client CLI/SDK (P7)
-    participant M as Master (P2)
-    participant CS1 as ChunkServer 1 (Primary Replica)
-    participant CS2 as ChunkServer 2 (Healthy Fallback)
+    participant CA as Client A (Venus)
+    participant CO as Coordinator (Vice)
+    participant CB as Client B (Venus)
 
-    C->>M: OP_GET_FILE_LOCS(path)
-    M-->>C: List of {chunk_id, version, expected_crc, [CS1, CS2, CS3]}
+    Note over CA,CO: Both A and B cached report.txt at v1
+    Note over CA,CO: Network severed at t=0s (for 300s!)
 
-    loop For each chunk
-        C->>CS1: OP_GET_CHUNK(chunk_id, expected_version)
-        CS1->>CS1: Read .blk & .meta, verify CRC32
-        alt CS1 returns valid data & CRC matches
-            CS1-->>C: OK + chunk bytes
-        else CS1 times out OR CRC mismatch OR stale version
-            CS1-->>C: ERR_CRC_MISMATCH (or socket error)
-            C->>M: OP_REPORT_CORRUPT(chunk_id, CS1)
-            Note over M: Master quarantines CS1 replica & queues P5 Self-Healing
-            C->>CS2: OP_GET_CHUNK(chunk_id, expected_version)
-            CS2-->>C: OK + verified chunk bytes
-        end
+    loop Ping every 3-5s
+        CA->>CO: gRPC Ping (timeout 2s)
+        CO--xCA: DeadlineExceeded / Unavailable
+        CA->>CA: State = OFFLINE; cached files tagged STALE_UNVERIFIED
     end
+
+    Note over CA: User on A reads cached report.txt (v1) & uploads edited report.txt (base_version=1)
+    CA->>CA: Write pending/<op_id> + SQLite pending_ops (status=PENDING)
+
+    Note over CB,CO: Meanwhile at t=120s, online Client B edits report.txt -> commits v2!
+    CB->>CO: UploadFile(report.txt, base_version=1, op_id_B)
+    CO-->>CB: COMMITTED (version=2)
+
+    Note over CA,CO: Network restored at t=300s!
+    CA->>CO: gRPC Ping -> OK! State = ONLINE
+    CA->>CA: Sync Loop reads pending_ops in FIFO order
+    CA->>CO: UploadFile(report.txt, base_version=1, op_id_A, bytes_A)
+
+    CO->>CO: SQLite Tx: base_version (1) != current_version (2) -> CONFLICT!
+    CO->>CO: Keep report.txt at v2; store A's copy as report.conflict-A-<ts>.txt (v1)
+    CO-->>CA: CONFLICT (kept v2, saved report.conflict-A-<ts>.txt)
+    CA->>CA: Mark op CONFLICT, fetch latest report.txt v2 + conflict copy
 ```
 
 ---
 
-## 3. Fault Tolerance & Autonomous Self-Healing Flow
+## 4. Storage Node Failure & Autonomous `RF = 2` Self-Healing
 
-**Goal:** Automatically detect dead ChunkServers or corrupted blocks and restore `RF = 3` without operator intervention.
+**Goal:** One of 3 Storage Nodes crashes; online clients continue downloading cleanly while Coordinator restores `RF = 2` automatically.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant CS1 as ChunkServer 1 (Healthy Source)
-    participant CS2 as ChunkServer 2 (Crashes!)
-    participant CS4 as ChunkServer 4 (Healthy Target)
-    participant M as Master Health & Healer (P5)
+    participant S1 as Storage 1 (Healthy)
+    participant S2 as Storage 2 (Crashes!)
+    participant S3 as Storage 3 (Healthy, Empty)
+    participant CO as Coordinator Repair Worker (P6)
 
-    loop Every 2 seconds
-        CS1->>M: OP_HEARTBEAT(free_bytes, load, chunk_count)
-        M-->>CS1: OK (no pending orders)
-        CS4->>M: OP_HEARTBEAT(free_bytes, load, chunk_count)
-        M-->>CS4: OK
+    loop Every 3 seconds
+        S1->>CO: StorageHeartbeat(node=S1, free_bytes)
+        S3->>CO: StorageHeartbeat(node=S3, free_bytes)
     end
 
-    Note over CS2: CS2 container killed / network severed at t=0s
-    Note over M: t=4s: CS2 marked SUSPECT (excluded from new writes)
-    Note over M: t=6s: CS2 marked DEAD!
+    Note over S2: S2 killed at t=0s; misses 3 heartbeats (~9-10s)
+    CO->>CO: Mark S2 = OFFLINE in storage_nodes table
+    CO->>CO: Repair Scan finds files with only 1 ONLINE replica (on S1)
 
-    M->>M: Scan index -> find chunks hosted on CS2
-    M->>M: Enqueue under-replicated chunks (live_replicas=2 < RF=3)
-    M->>M: Pick source=CS1, target=CS4 (most free space, lacks chunk)
-
-    CS4->>M: OP_HEARTBEAT(...)
-    M-->>CS4: Pending Order -> OP_REPLICATE_CHUNK(chunk_id, version, src=CS1)
-
-    CS4->>CS1: OP_GET_CHUNK(chunk_id, version)
-    CS1-->>CS4: Chunk bytes + CRC32
-    CS4->>CS4: Verify CRC32 -> atomic write -> fsync
-    CS4->>M: OP_FULL_BLOCK_REPORT / Chunk Added Ack(chunk_id, version)
-    M->>M: Add CS4 to chunk replica set -> RF=3 Restored!
+    CO->>S1: GetFile(file_id_vN)
+    S1-->>CO: File stream
+    CO->>CO: Verify SHA-256
+    CO->>S3: PutFile(file_id_vN, sha256, bytes)
+    S3-->>CO: ACK (fsync + SHA-256 verified)
+    CO->>CO: SQLite Tx: Insert (file_id, vN, S3) into replicas -> RF=2 Restored!
 ```
 
-### 3.1 Bit-Rot Scrubber Healing (Silent Disk Corruption)
-1. Background scrubber thread in `ChunkServer` wakes every `30s`, computes CRC32 on local `.blk` files.
-2. If `computed_crc != meta.crc32`, ChunkServer moves `<chunk_id>.blk` to `quarantine/`, removes it from active index, and sends `OP_REPORT_CORRUPT(chunk_id, self_node_id)` to Master.
-3. Master removes that node from the chunk's replica list and immediately triggers the Self-Healing loop above to copy a clean replica to a healthy node.
-
----
-
-## 4. Parallel MapReduce Execution Flow over AegisFS
-
-**Goal:** Execute parallel analytics (`wordcount`, `logstats`) directly where data resides, minimizing network transfer.
-
-```mermaid
-flowchart LR
-    Sub["1. Client: mr-run wordcount /in.txt /out"] --> Coord["2. MR Master queries AegisFS Master for chunk locations"]
-    Coord --> Sched["3. Locality Scheduler assigns Chunk K -> Co-located MR Worker"]
-
-    subgraph ParallelMap["4. Parallel Map Phase"]
-        direction TB
-        M1["MR Worker 1 reads local Chunk 1 -> Hash Partition (0..R-1)"]
-        M2["MR Worker 2 reads local Chunk 2 -> Hash Partition (0..R-1)"]
-        M3["MR Worker 3 reads local Chunk 3 -> Hash Partition (0..R-1)"]
-    end
-
-    Sched --> M1
-    Sched --> M2
-    Sched --> M3
-
-    subgraph ShuffleReduce["5. Shuffle, Sort & Reduce Phase"]
-        direction TB
-        R0["Reducer 0 pulls Partition 0 from all Mappers -> Sort -> Reduce"]
-        R1["Reducer 1 pulls Partition 1 from all Mappers -> Sort -> Reduce"]
-    end
-
-    M1 & M2 & M3 -->|"OP_MR_FETCH_SHUFFLE"| R0
-    M1 & M2 & M3 -->|"OP_MR_FETCH_SHUFFLE"| R1
-
-    R0 & R1 -->|"6. Write final parts via Client SDK (RF=3)"| OutDFS["AegisFS: /out/part-00000, part-00001"]
-```
-
-### MapReduce Worker Failure Recovery
-- If `MR Worker 2` crashes mid-Map, `MR Master` detects heartbeat timeout (`> 8s`), marks `Map Task 2` as `PENDING`, and immediately re-dispatches `Chunk 2` to `MR Worker 4` (which either holds a replica of `Chunk 2` or pulls it from `CS3`).
-
----
-
-## 5. Dynamic Horizontal Scale-Out & Stale Node Rejoin Flow
-
-1. **New Node Scale-Out:**
-   - Operator runs `docker compose up -d --scale chunk=6` (or boots a cloud VM).
-   - New `aegis-chunk` sends `OP_REGISTER_NODE(host, data_port, free_bytes)` + `OP_FULL_BLOCK_REPORT(empty)`.
-   - Master assigns `node_id`, marks it `NODE_ALIVE`, and immediately routes new allocations and healing copies to it.
-2. **Dead Node Rejoin (Split-Brain / Stale Chunk Prevention):**
-   - Suppose `CS2` comes back online after missing overwrites/deletes while partitioned.
-   - `CS2` sends `OP_REGISTER_NODE` + `OP_FULL_BLOCK_REPORT` listing its old chunks `(chunk_id, version_old)`.
-   - Master compares `version_old` vs `master_version` (or sees `chunk_id` was deleted):
-     - Master responds with `OP_DELETE_CHUNK` for all stale/deleted IDs.
-     - Valid unchanged chunks are accepted into the replica set (and Master can trigger excess-replica trim if `live_replicas > RF`).
+> If `S2` later restarts and rejoins, it reports stored `<file_id>_v<version>` keys; Coordinator checks `coordinator.db` and instructs `S2` to delete obsolete/garbage-collected files, or marks files `DEGRADED` if fewer than 2 healthy nodes exist in the cluster.
