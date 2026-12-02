@@ -1,138 +1,150 @@
-# 03 — Technical Architecture
+# 03 — Technical Architecture (C11)
 
 ## 1. High-Level System Architecture
 
 ```mermaid
 flowchart TB
-    subgraph ClientA["Client A Workstation / Laptop (Venus Agent)"]
-        UI_A["Local Web Dashboard (:8081)"]
-        VENUS_A["Client Agent A (CLI + Sync Loop + Ping)"]
-        CACHE_A["cache/ + pending/ + local.db (SQLite)"]
-        UI_A <--> VENUS_A <--> CACHE_A
+    subgraph ClientA["Client A Workstation / Container (Venus Agent in C)"]
+        UI_A["Local Web Dashboard (HTML/JS on :8081)"]
+        VENUS_A["aegis-client A (CLI + Ping + Watch + Sync threads)"]
+        CACHE_A["cache/ + pending/ + local.db (SQLite3)"]
+        UI_A <-->|"HTTP/JSON"| VENUS_A <--> CACHE_A
     end
 
-    subgraph ClientB["Client B Workstation / Laptop (Venus Agent)"]
-        UI_B["Local Web Dashboard (:8082)"]
-        VENUS_B["Client Agent B (CLI + Sync Loop + Ping)"]
-        CACHE_B["cache/ + pending/ + local.db (SQLite)"]
-        UI_B <--> VENUS_B <--> CACHE_B
+    subgraph ClientB["Client B Workstation / Container (Venus Agent in C)"]
+        UI_B["Local Web Dashboard (HTML/JS on :8082)"]
+        VENUS_B["aegis-client B (CLI + Ping + Watch + Sync threads)"]
+        CACHE_B["cache/ + pending/ + local.db (SQLite3)"]
+        UI_B <-->|"HTTP/JSON"| VENUS_B <--> CACHE_B
     end
 
-    subgraph ViceCluster["Server / Cloud Cluster (Vice + Storage Tier)"]
-        COORD["Coordinator (:50051 gRPC, :8080 Admin/UI API)"]
-        SQLITE[("coordinator.db (SQLite WAL)")]
-        REPAIR["Background Repair & Heartbeat Monitor"]
+    subgraph ViceCluster["Server / Cloud Cluster (Vice + Storage Tier in C)"]
+        COORD["aegis-coordinator (:9000 TCP RPC, :8080 HTTP/JSON UI API)"]
+        SQLITE[("coordinator.db (SQLite3 WAL)")]
+        REPAIR["Background Repair & Heartbeat Monitor Threads"]
         COORD <--> SQLITE
         REPAIR <--> COORD
 
         subgraph StorageTier["3 Independent Storage Nodes (RF = 2)"]
-            S1["Storage Node 1 (:50061) + Disk 1"]
-            S2["Storage Node 2 (:50062) + Disk 2"]
-            S3["Storage Node 3 (:50063) + Disk 3"]
+            S1["aegis-storage 1 (:9101) + Disk 1"]
+            S2["aegis-storage 2 (:9102) + Disk 2"]
+            S3["aegis-storage 3 (:9103) + Disk 3"]
         end
 
-        COORD <-->|"PutFile / GetFile / Heartbeat"| S1
-        COORD <-->|"PutFile / GetFile / Heartbeat"| S2
-        COORD <-->|"PutFile / GetFile / Heartbeat"| S3
+        COORD <-->|"OP_PUT_FILE / OP_GET_FILE / OP_STORAGE_HB"| S1
+        COORD <-->|"OP_PUT_FILE / OP_GET_FILE / OP_STORAGE_HB"| S2
+        COORD <-->|"OP_PUT_FILE / OP_GET_FILE / OP_STORAGE_HB"| S3
     end
 
-    VENUS_A <-->|"gRPC (TLS + Token): Upload, Download, Ping, WatchEvents"| COORD
-    VENUS_B <-->|"gRPC (TLS + Token): Upload, Download, Ping, WatchEvents"| COORD
+    VENUS_A <-->|"TCP Binary RPC (TLS + Token): Upload, Download, Ping, WatchEvents"| COORD
+    VENUS_B <-->|"TCP Binary RPC (TLS + Token): Upload, Download, Ping, WatchEvents"| COORD
 ```
 
 ---
 
-## 2. Go Repository Layout & 7-Person File Ownership
+## 2. C11 Repository Layout & Strict File Ownership (7 Engineers)
 
-Every directory and file has **one primary owner** to maximize parallel velocity across the 7-person team:
+Every file has **one primary owner** so all 7 members code in parallel with zero merge conflicts:
 
 ```text
 AegisFS/
-├── go.mod / go.sum                     # [P1] Go module & gRPC/SQLite dependencies
-├── Makefile                            # [P7] proto-gen, build, test, docker-up, chaos scripts
-├── proto/
-│   └── aegisfs.proto                   # [P1] FROZEN Day 1: Coordinator, Storage & Callback gRPC contracts
-├── gen/aegisfspb/                      # [P1] Generated protobuf + gRPC Go bindings
-├── pkg/common/                         # [P1] Shared helpers (config, TLS/token auth, SHA-256, logger)
-├── coordinator/                        # Vice Server Daemon (aegis-coordinator)
-│   ├── main.go                         # [P2] Server bootstrap, SQLite init, gRPC + Admin HTTP wiring
-│   ├── db.go                           # [P2] SQLite schema, transactional commit, operation_id dedup
-│   ├── service.go                      # [P2] ListFiles, UploadFile, DownloadFile, GetFileVersion, Ping, Conflict handler
-│   ├── callbacks.go                    # [P3] AFS callback registry, WatchEvents gRPC stream, invalidation fan-out
-│   ├── api_status.go                   # [P3] HTTP/JSON status & sync-event endpoints for Web Dashboard
-│   ├── replication.go                  # [P6] RF=2 dual-node placement, read failover, SHA-256 verification
-│   └── repair.go                       # [P6] 3s heartbeat tracker, OFFLINE detection, background self-healing worker
-├── storage/                            # Storage Node Daemon (aegis-storage)
-│   ├── main.go                         # [P6] Storage gRPC server + 3s heartbeat sender + startup reconciliation
-│   └── disk.go                         # [P6] ID-based disk layout (<data>/<file_id>_v<ver>.dat), atomic temp+fsync+rename
-├── client/                             # Venus Client Agent (aegis-client)
-│   ├── main.go                         # [P5] CLI + background daemon entrypoint + local UI server binding
-│   ├── cache.go                        # [P4] cache/ whole-file store, SHA-256 check, local.db cache index
-│   ├── state.go                        # [P4] Ping loop (3-5s), ONLINE/OFFLINE transition, callback/polling listener
-│   ├── offline_queue.go                # [P5] pending/ disk staging, SQLite queue persistence across restarts
-│   └── syncer.go                       # [P5] Ordered reconnect replay, operation_id retry, conflict handling
-├── ui/                                 # Localhost Web Dashboard
-│   ├── server.go                       # [P7] Embedded/static HTTP server + client/coordinator REST bridge
-│   └── web/                            # [P7] HTML/JS (or React build): Files, Sync Center, Replica Map, Logs
-├── deploy/                             # Cloud & Container Orchestration
-│   ├── Dockerfile.coordinator          # [P7] Coordinator container image
-│   ├── Dockerfile.storage              # [P7] Storage Node container image
-│   ├── Dockerfile.client               # [P7] Client Agent container image
-│   ├── docker-compose.yml              # [P7] 1 Coordinator + 3 Storage Nodes + Client A + Client B
-│   └── aws/                            # [P7] EC2 setup scripts, TLS cert gen, Security Group/VPC notes
+├── Makefile                            # [P7] Build binaries, unit tests, ASan, Docker, E2E
+├── include/                            # [FROZEN DAY 1 AM — P1 stewards PRs]
+│   ├── aegis_types.h                   # [P1] Error codes, enums, constants, shared structs
+│   ├── aegis_proto.h                   # [P1] 32B binary RPC header, opcodes, packed payload structs
+│   ├── aegis_common.h                  # [P1] Socket, codec, TLS/auth, SHA-256, logger, threadpool APIs
+│   ├── aegis_coord_internal.h          # [P2/P3/P6] Coordinator DB, CallbackHub, Replica/Repair hooks
+│   └── aegis_client_internal.h         # [P4/P5/P7] Client Cache, State, Queue, Syncer & HTTP UI hooks
+├── src/
+│   ├── common/                         # [P1] Shared static library (libaegis_common.a)
+│   │   ├── net.c                       # [P1] TCP listen/connect, read_exact, write_all, timeouts, OpenSSL TLS
+│   │   ├── codec.c                     # [P1] 32B header pack/unpack (hton/ntoh) & CRC32 header check
+│   │   ├── crypto_hash.c               # [P1] OpenSSL EVP SHA-256 streaming & IEEE CRC32 + UUID v4 helper
+│   │   ├── auth_config.c               # [P1] Env config loader, bearer token check, safe filename validator
+│   │   ├── log.c                       # [P1] Thread-safe mutex-locked logger
+│   │   └── threadpool.c                # [P1] Bounded ring-buffer pthread worker pool
+│   ├── coordinator/                    # Vice Coordinator Daemon (aegis-coordinator)
+│   │   ├── coord_main.c                # [P2] Daemon bootstrap, SQLite WAL open, RPC accept + threadpool router
+│   │   ├── coord_db.c                  # [P2] SQLite schema, BEGIN IMMEDIATE tx, operation_id dedup
+│   │   ├── coord_service.c             # [P2] OP_PING, OP_LIST_FILES, OP_GET_VERSION, OP_UPLOAD, OP_DOWNLOAD, conflict copy
+│   │   ├── callbacks.c                 # [P3] Subscriber list, OP_WATCH_EVENTS push thread, invalidation fan-out
+│   │   ├── api_status.c                # [P3] Lightweight C HTTP/JSON server (:8080) -> /api/status, /api/files, /api/nodes, /api/events
+│   │   ├── replication.c               # [P6] RF=2 node picker, dual OP_PUT_FILE, failover OP_GET_FILE
+│   │   └── repair.c                    # [P6] 3s heartbeat tracker, OFFLINE detector, background self-healing thread
+│   ├── storage/                        # Storage Node Daemon (aegis-storage)
+│   │   ├── storage_main.c              # [P6] Storage RPC server, startup object scan, 3s heartbeat thread
+│   │   └── disk.c                      # [P6] UUID-keyed objects/<file_id>_v<ver>.dat, atomic tmp->fsync->sha256->rename
+│   ├── client/                         # Venus Client Agent (aegis-client)
+│   │   ├── client_main.c               # [P5] CLI parser (upload, download, ls, status, sync, daemon) & threads init
+│   │   ├── cache.c                     # [P4] local.db cached_files, cache/<file_id> atomic store, SHA-256 verify
+│   │   ├── state.c                     # [P4] 3-5s Ping thread (ONLINE/OFFLINE), WatchEvents listener + 5s poll fallback
+│   │   ├── offline_queue.c             # [P5] pending/<op_id> staging, SQLite pending_ops persistence across restarts
+│   │   └── syncer.c                    # [P5] FIFO reconnect sync thread, exponential backoff, conflict handling
+│   └── ui/                             # [P7] Client Localhost Web UI Server + Frontend Assets
+│       ├── ui_http.c                   # [P7] Lightweight C HTTP server (:8081) serving static HTML/JS + /local/* JSON
+│       └── web/                        # [P7] index.html, app.js, styles.css (Files, Sync Center, Replica Map, Logs)
+├── deploy/                             # [P7] Container & Cloud Deployment
+│   ├── Dockerfile.coord                # [P7] Debian-slim/Alpine C build -> aegis-coordinator
+│   ├── Dockerfile.storage              # [P7] -> aegis-storage
+│   ├── Dockerfile.client               # [P7] -> aegis-client + ui/web assets
+│   ├── docker-compose.yml              # [P7] 1 Coordinator + 3 Storage Nodes (3 volumes) + Client A + Client B
+│   └── aws/                            # [P7] ec2-setup.sh, gen-tls.sh, vpc-security-groups.md
 └── tests/
-    ├── unit/                           # [P1..P6] Per-package Go unit tests (`go test ./...`)
-    └── e2e/                            # [P7] Automated 6-scenario E2E & 300s offline chaos harness
+    ├── unit/                           # [P1..P6] 6 C unit test binaries (test_common, test_coord_db, test_callbacks, test_cache, test_sync, test_storage_repair)
+    └── e2e/                            # [P7] run_e2e.sh automating Scenarios 1-5 in Docker
 ```
 
 ---
 
-## 3. SQLite Data Models
+## 3. SQLite3 Schemas (`coordinator.db` & `local.db`)
 
-### 3.1 Coordinator Metadata (`coordinator.db`, WAL Mode Enabled)
+Both databases MUST open with:
+`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;`
+
+### 3.1 Coordinator Metadata (`coordinator.db`)
 
 ```sql
-CREATE TABLE files (
-    file_id         TEXT PRIMARY KEY,          -- UUID (never raw user path on disk)
+CREATE TABLE IF NOT EXISTS files (
+    file_id         TEXT PRIMARY KEY,          -- UUID v4 (never raw user path on disk)
     name            TEXT UNIQUE NOT NULL,      -- Logical shared path e.g. "report.txt"
     current_version INTEGER NOT NULL,          -- Monotonic: 1, 2, 3...
-    sha256          TEXT NOT NULL,             -- Hex digest of current version
+    sha256          TEXT NOT NULL,             -- 64-char hex digest
     size_bytes      INTEGER NOT NULL,
-    status          TEXT NOT NULL,             -- HEALTHY | DEGRADED
-    updated_at      DATETIME NOT NULL
+    status          TEXT NOT NULL,             -- HEALTHY | DEGRADED | UNAVAILABLE
+    updated_at      INTEGER NOT NULL           -- Unix epoch ms
 );
 
-CREATE TABLE replicas (
+CREATE TABLE IF NOT EXISTS replicas (
     file_id         TEXT NOT NULL,
     version         INTEGER NOT NULL,
     node_id         TEXT NOT NULL,             -- e.g. "storage-1"
     storage_key     TEXT NOT NULL,             -- "<file_id>_v<version>"
-    verified_at     DATETIME NOT NULL,
+    verified_at     INTEGER NOT NULL,
     PRIMARY KEY (file_id, version, node_id)
 );
 
-CREATE TABLE operations (
-    operation_id    TEXT PRIMARY KEY,          -- Client UUID for idempotent retries
+CREATE TABLE IF NOT EXISTS operations (
+    operation_id    TEXT PRIMARY KEY,          -- Client UUID v4 for idempotent retries
     file_id         TEXT NOT NULL,
     result_version  INTEGER NOT NULL,
     status          TEXT NOT NULL,             -- COMMITTED | CONFLICT
-    result_name     TEXT NOT NULL,             -- Normal name or "<name>.conflict-<client>.<ext>"
-    created_at      DATETIME NOT NULL
+    result_name     TEXT NOT NULL,             -- Primary name or "<stem>.conflict-<client>-<ts>.<ext>"
+    created_at      INTEGER NOT NULL
 );
 
-CREATE TABLE storage_nodes (
+CREATE TABLE IF NOT EXISTS storage_nodes (
     node_id         TEXT PRIMARY KEY,
-    address         TEXT NOT NULL,
+    address         TEXT NOT NULL,             -- "host:port"
     status          TEXT NOT NULL,             -- ONLINE | OFFLINE
     free_bytes      INTEGER NOT NULL,
-    last_seen       DATETIME NOT NULL
+    last_seen       INTEGER NOT NULL
 );
 ```
 
 ### 3.2 Client Local Metadata (`local.db`)
 
 ```sql
-CREATE TABLE cached_files (
+CREATE TABLE IF NOT EXISTS cached_files (
     file_id         TEXT PRIMARY KEY,
     name            TEXT UNIQUE NOT NULL,
     version         INTEGER NOT NULL,
@@ -140,41 +152,31 @@ CREATE TABLE cached_files (
     size_bytes      INTEGER NOT NULL,
     cache_state     TEXT NOT NULL,             -- VALID | STALE_UNVERIFIED | INVALIDATED
     local_path      TEXT NOT NULL,             -- cache/<file_id>
-    updated_at      DATETIME NOT NULL
+    updated_at      INTEGER NOT NULL
 );
 
-CREATE TABLE pending_ops (
+CREATE TABLE IF NOT EXISTS pending_ops (
     operation_id    TEXT PRIMARY KEY,
     op_type         TEXT NOT NULL,             -- UPLOAD | UPDATE
     file_name       TEXT NOT NULL,
-    base_version    INTEGER NOT NULL,          -- 0 for new file, else cached version edited
+    base_version    INTEGER NOT NULL,          -- 0 for new file, else cached base_version
     pending_path    TEXT NOT NULL,             -- pending/<operation_id>
     sha256          TEXT NOT NULL,
     size_bytes      INTEGER NOT NULL,
     sync_state      TEXT NOT NULL,             -- PENDING | IN_FLIGHT | SYNCED | CONFLICT | FAILED
-    conflict_note   TEXT,
-    created_at      DATETIME NOT NULL
+    conflict_note   TEXT NOT NULL DEFAULT '',
+    created_at      INTEGER NOT NULL
 );
 ```
 
 ---
 
-## 4. Disk Storage Layout & Path Safety
+## 4. On-Disk Storage Layout & Path Safety
 
-- **Storage Node Disk (`<storage_data_dir>/`):**
-  - `objects/<file_id>_v<version>.dat` — immutable raw file payload (keyed strictly by UUID + version; user-supplied filenames are **never** joined into OS paths to prevent `../` path traversal).
-  - `tmp/<uuid>.tmp` — staging file written + `fsync()` + SHA-256 verified before `os.Rename()` to `objects/`.
-- **Client Workstation (`<client_data_dir>/`):**
+- **Storage Node Disk (`<AEGIS_DATA_DIR>/`):**
+  - `objects/<file_id>_v<version>.dat` — immutable raw file payload (validated strictly as `[a-f0-9-]+_v[0-9]+`; user filenames never touch disk paths).
+  - `tmp/<uuid>.tmp` — staging path (`write -> fsync -> SHA-256 verify -> rename`).
+- **Client Disk (`<AEGIS_DATA_DIR>/`):**
   - `cache/<file_id>` — whole-file local cache copy.
-  - `pending/<operation_id>` — durable staged upload/edit created while offline.
-  - `local.db` — SQLite cache index and persistent operation queue.
-
----
-
-## 5. Cloud & Local Deployment Topologies
-
-| Environment | Topology | Purpose |
-| :--- | :--- | :--- |
-| **Local Dev & Chaos Lab** | Docker Compose: `coordinator` + `storage-1`, `storage-2`, `storage-3` (3 separate named volumes) + `client-a` + `client-b` | Fast iteration, automated 300s network disconnect (`docker network disconnect`), and storage kill tests; primary **demo backup** |
-| **AWS EC2 Optimal** | 1 EC2 (`coordinator`, public gRPC TLS port + Security Group) + 3 EC2 (`storage-1..3` in private VPC subnet, separate EBS volumes) + 2 physical laptops (`Client A`, `Client B`) | Proves real machine fault tolerance & Internet multi-client operation |
-| **AWS EC2 Budget** | 1 EC2 running Coordinator + 3 Storage containers (separate Docker volumes) + 2 physical laptops connecting over gRPC TLS + bearer token | Low-cost cloud demo proving 2 real laptops over the Internet |
+  - `pending/<operation_id>` — durable staged upload/edit created while `OFFLINE`.
+  - `local.db` — SQLite3 cache index and persistent operation queue.
