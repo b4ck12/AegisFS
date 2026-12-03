@@ -1,0 +1,10 @@
+build/
+*.o
+*.a
+*.so
+*.pem
+*.key
+*.db
+*.db-wal
+*.db-shm
+.env
