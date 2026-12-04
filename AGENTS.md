@@ -12,6 +12,9 @@ Before implementing, modifying, debugging, refactoring, testing, or reviewing an
 - **Specifications:** Follow [`docs/03-architecture.md`](docs/03-architecture.md), [`docs/05-rules.md`](docs/05-rules.md), [`docs/07-protocol-and-contracts.md`](docs/07-protocol-and-contracts.md), [`docs/08-dev-setup-and-testing.md`](docs/08-dev-setup-and-testing.md), and 7-person parallel ownership in [`docs/06-tasks.md`](docs/06-tasks.md).
 - **Domain Model:** AFS-inspired distributed filesystem (Venus Client Agent + Vice Coordinator + 3 Storage Nodes with whole-file `RF=2` replication) plus Coda-style 300-second offline operation and reconnect synchronization.
 - **Out-of-Scope (Do NOT Implement):** Multi-Coordinator Raft/Paxos consensus, FUSE/OpenAFS kernel mount, Kubernetes, MapReduce compute framework, or automatic text diff/merge on conflicts.
+- **Implemented Modules:**
+  - Person 1 (`libaegis_common.a`): `include/aegis_{types,proto,common}.h`, `src/common/*.c`, `tests/unit/test_common.c`.
+  - Person 2 (Coordinator Core, Day 1-2): `include/aegis_coord_internal.h` (shared P2/P3/P6 contract and wire byte-order helpers), `src/coordinator/{coord_db,coord_service,coord_main}.c`, `tests/unit/test_coord_db.c`.
 
 ## Non-Negotiable Rules
 
