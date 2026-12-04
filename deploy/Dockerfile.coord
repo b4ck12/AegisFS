@@ -1,0 +1,43 @@
+# Multi-stage C11 build for AegisFS 2.0 Vice Coordinator (aegis-coordinator)
+FROM debian:bookworm-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc \
+        make \
+        libc6-dev \
+        libsqlite3-dev \
+        libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Makefile ./
+COPY include ./include
+COPY src ./src
+
+RUN make bin/aegis-coordinator
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libsqlite3-0 \
+        libssl3 \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=builder /src/bin/aegis-coordinator /usr/local/bin/aegis-coordinator
+RUN mkdir -p /data
+
+ENV AEGIS_BIND_IP=0.0.0.0 \
+    AEGIS_PORT=9000 \
+    AEGIS_COORD_PORT=9000 \
+    AEGIS_HTTP_PORT=8080 \
+    AEGIS_DATA_DIR=/data \
+    AEGIS_TLS_ENABLE=0 \
+    AEGIS_TLS_ENABLED=0
+
+VOLUME ["/data"]
+EXPOSE 9000 8080
+
+ENTRYPOINT ["aegis-coordinator"]

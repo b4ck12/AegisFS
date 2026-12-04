@@ -1,0 +1,48 @@
+# Multi-stage C11 build for AegisFS 2.0 Venus Client Agent + Local Web UI (aegis-client)
+FROM debian:bookworm-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc \
+        make \
+        libc6-dev \
+        libsqlite3-dev \
+        libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Makefile ./
+COPY include ./include
+COPY src ./src
+
+RUN make bin/aegis-client
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libsqlite3-0 \
+        libssl3 \
+        ca-certificates \
+        curl \
+        sqlite3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=builder /src/bin/aegis-client /usr/local/bin/aegis-client
+COPY src/ui/web /app/web
+RUN mkdir -p /data
+
+ENV AEGIS_COORD_HOST=coordinator \
+    AEGIS_COORD_PORT=9000 \
+    AEGIS_CLIENT_ID=client-a \
+    AEGIS_DATA_DIR=/data \
+    AEGIS_UI_BIND_IP=0.0.0.0 \
+    AEGIS_UI_PORT=8081 \
+    AEGIS_UI_WEB_DIR=/app/web \
+    AEGIS_COORD_HTTP_URL=http://localhost:8080 \
+    AEGIS_TLS_ENABLE=0 \
+    AEGIS_TLS_ENABLED=0
+
+VOLUME ["/data"]
+EXPOSE 8081
+
+CMD ["aegis-client", "daemon"]
