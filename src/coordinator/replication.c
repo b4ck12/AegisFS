@@ -58,18 +58,30 @@ int repl_write_rf2(coord_ctx_t *ctx, const char *key, const char *path, const ch
                    char out_node_ids[2][32]) {
     aegis_node_info_t *nodes = NULL;
     size_t count = 0, healthy = 0, stored = 0;
+    const aegis_node_info_t *first_replica = NULL;
     char ids[2][32] = {{0}};
     if (!ctx || !key || !path || !expected || !out_node_ids) return ERR_INVALID_ARG;
     int rc = coord_db_list_nodes(ctx, &nodes, &count);
     if (rc != AEGIS_OK) return rc;
+    for (size_t i = 0; i < count; ++i) {
+        if (nodes[i].status == AEGIS_NODE_ONLINE) ++healthy;
+    }
+    if (healthy < 2) {
+        free(nodes);
+        return ERR_NO_HEALTHY_STORAGE;
+    }
     for (size_t i = 0; i < count && stored < 2; ++i) {
         if (nodes[i].status != AEGIS_NODE_ONLINE) continue;
-        ++healthy;
-        if (repl_put_node(ctx, &nodes[i], key, path, expected) == AEGIS_OK)
+        if (first_replica && nodes[i].port == first_replica->port &&
+            strcmp(nodes[i].host, first_replica->host) == 0)
+            continue;
+        if (repl_put_node(ctx, &nodes[i], key, path, expected) == AEGIS_OK) {
+            if (stored == 0) first_replica = &nodes[i];
             memcpy(ids[stored++], nodes[i].node_id, sizeof(ids[0]));
+        }
     }
     free(nodes);
-    if (stored != 2) return healthy < 2 ? ERR_NO_HEALTHY_STORAGE : ERR_REPLICA_FAILED;
+    if (stored != 2) return ERR_REPLICA_FAILED;
     memcpy(out_node_ids, ids, sizeof(ids));
     return AEGIS_OK;
 }

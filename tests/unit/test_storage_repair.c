@@ -51,6 +51,16 @@ static void test_heartbeat_timeout(void) {
     memcpy(hb.address, "localhost", sizeof("localhost"));
     hb.port = 9101;
     hb.free_bytes = 100000000;
+    char malformed[AEGIS_STORAGE_KEY_LEN];
+    memset(malformed, 'x', sizeof(malformed));
+    hb.key_count = 1;
+    assert(repair_handle_heartbeat(&ctx, &hb, malformed, &coord) == ERR_INVALID_ARG);
+    hb.key_count = 0;
+    memcpy(coord.peer_id, "storage-2", sizeof("storage-2"));
+    assert(repair_handle_heartbeat(&ctx, &hb, NULL, &coord) == ERR_INVALID_ARG);
+    assert(coord_db_list_nodes(&ctx, &nodes, &count) == AEGIS_OK && count == 0);
+    free(nodes);
+    coord.peer_id[0] = 0;
     assert(repair_handle_heartbeat(&ctx, &hb, NULL, &coord) == AEGIS_OK);
     assert(net_recv_frame(&storage, &hdr, &reply, sizeof(rpc_storage_hb_resp_t)) == AEGIS_OK);
     assert(hdr.msg_type == OP_STORAGE_HB_RESP && hdr.status_code == AEGIS_OK);

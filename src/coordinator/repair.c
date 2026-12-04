@@ -33,6 +33,15 @@ int repair_handle_heartbeat(coord_ctx_t *ctx, const rpc_storage_hb_t *hb, const 
                             aegis_conn_t *conn) {
     if (!ctx || !hb || !conn || !hb->node_id[0] || !hb->address[0] || !hb->port ||
         (hb->key_count && !keys) || hb->key_count > 32766) return ERR_INVALID_ARG;
+    if (!memchr(hb->node_id, 0, sizeof(hb->node_id)) ||
+        !memchr(hb->address, 0, sizeof(hb->address)) ||
+        (conn->peer_id[0] && strcmp(conn->peer_id, hb->node_id) != 0))
+        return ERR_INVALID_ARG;
+    /* Validate the entire inventory before refreshing the node's liveness. */
+    for (size_t i = 0; i < hb->key_count; ++i) {
+        if (!memchr(keys + i * AEGIS_STORAGE_KEY_LEN, 0, AEGIS_STORAGE_KEY_LEN))
+            return ERR_INVALID_ARG;
+    }
     size_t length = sizeof(rpc_storage_hb_resp_t);
     unsigned char *reply = calloc(1, length + (size_t)hb->key_count * AEGIS_STORAGE_KEY_LEN);
     if (!reply) return ERR_DISK_IO;
@@ -42,7 +51,6 @@ int repair_handle_heartbeat(coord_ctx_t *ctx, const rpc_storage_hb_t *hb, const 
     for (size_t i = 0; rc == AEGIS_OK && i < hb->key_count; ++i) {
         const char *key = keys + i * AEGIS_STORAGE_KEY_LEN;
         bool allowed = false;
-        if (!memchr(key, 0, AEGIS_STORAGE_KEY_LEN)) { rc = ERR_INVALID_ARG; break; }
         rc = prune_allowed(ctx, key, hb->node_id, &allowed);
         if (rc == AEGIS_OK && allowed) {
             memcpy(reply + length, key, AEGIS_STORAGE_KEY_LEN);
