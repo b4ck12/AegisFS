@@ -1,0 +1,176 @@
+# AegisFS 2.0 — 6-Container Local Docker Chaos Lab
+# 1 Vice Coordinator + 3 Independent Storage Nodes (RF=2) + 2 Venus Clients (A & B)
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.yml up --build -d
+#   docker network disconnect aegisfs_net client-a   # Real 300s offline test
+#   docker compose -f deploy/docker-compose.yml kill storage-2  # RF=2 failover + repair
+
+services:
+  coordinator:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.coord
+    container_name: coordinator
+    hostname: coordinator
+    environment:
+      AEGIS_BIND_IP: "0.0.0.0"
+      AEGIS_PORT: "9000"
+      AEGIS_COORD_PORT: "9000"
+      AEGIS_HTTP_PORT: "8080"
+      AEGIS_UI_PORT: "8080"
+      AEGIS_DATA_DIR: "/data"
+      AEGIS_CLIENT_TOKEN: "${AEGIS_CLIENT_TOKEN:-}"
+      AEGIS_TLS_ENABLE: "${AEGIS_TLS_ENABLE:-0}"
+      AEGIS_TLS_ENABLED: "${AEGIS_TLS_ENABLE:-0}"
+    ports:
+      # Bind RPC on 127.0.0.1 by default; set AEGIS_RPC_BIND=0.0.0.0 for 2-laptop LAN runs.
+      - "${AEGIS_RPC_BIND:-127.0.0.1}:9000:9000"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - coord_data:/data
+    networks:
+      - aegisfs_net
+    restart: unless-stopped
+
+  storage-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.storage
+    container_name: storage-1
+    hostname: storage-1
+    depends_on:
+      - coordinator
+    environment:
+      AEGIS_BIND_IP: "0.0.0.0"
+      AEGIS_NODE_ID: "storage-1"
+      AEGIS_STORAGE_HOST: "storage-1"
+      AEGIS_STORAGE_PORT: "9101"
+      AEGIS_PORT: "9101"
+      AEGIS_COORD_HOST: "coordinator"
+      AEGIS_COORD_PORT: "9000"
+      AEGIS_DATA_DIR: "/data"
+      AEGIS_CLIENT_TOKEN: "${AEGIS_CLIENT_TOKEN:-}"
+    volumes:
+      - storage1_data:/data
+    networks:
+      - aegisfs_net
+    restart: unless-stopped
+
+  storage-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.storage
+    container_name: storage-2
+    hostname: storage-2
+    depends_on:
+      - coordinator
+    environment:
+      AEGIS_BIND_IP: "0.0.0.0"
+      AEGIS_NODE_ID: "storage-2"
+      AEGIS_STORAGE_HOST: "storage-2"
+      AEGIS_STORAGE_PORT: "9102"
+      AEGIS_PORT: "9102"
+      AEGIS_COORD_HOST: "coordinator"
+      AEGIS_COORD_PORT: "9000"
+      AEGIS_DATA_DIR: "/data"
+      AEGIS_CLIENT_TOKEN: "${AEGIS_CLIENT_TOKEN:-}"
+    volumes:
+      - storage2_data:/data
+    networks:
+      - aegisfs_net
+    restart: unless-stopped
+
+  storage-3:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.storage
+    container_name: storage-3
+    hostname: storage-3
+    depends_on:
+      - coordinator
+    environment:
+      AEGIS_BIND_IP: "0.0.0.0"
+      AEGIS_NODE_ID: "storage-3"
+      AEGIS_STORAGE_HOST: "storage-3"
+      AEGIS_STORAGE_PORT: "9103"
+      AEGIS_PORT: "9103"
+      AEGIS_COORD_HOST: "coordinator"
+      AEGIS_COORD_PORT: "9000"
+      AEGIS_DATA_DIR: "/data"
+      AEGIS_CLIENT_TOKEN: "${AEGIS_CLIENT_TOKEN:-}"
+    volumes:
+      - storage3_data:/data
+    networks:
+      - aegisfs_net
+    restart: unless-stopped
+
+  client-a:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.client
+    container_name: client-a
+    hostname: client-a
+    depends_on:
+      - coordinator
+    environment:
+      AEGIS_CLIENT_ID: "client-a"
+      AEGIS_COORD_HOST: "coordinator"
+      AEGIS_COORD_PORT: "9000"
+      AEGIS_DATA_DIR: "/data"
+      AEGIS_UI_BIND_IP: "0.0.0.0"
+      AEGIS_UI_PORT: "8081"
+      AEGIS_UI_WEB_DIR: "/app/web"
+      AEGIS_COORD_HTTP_URL: "http://localhost:8080"
+      AEGIS_CLIENT_TOKEN: "${AEGIS_CLIENT_TOKEN:-}"
+      AEGIS_TLS_ENABLE: "${AEGIS_TLS_ENABLE:-0}"
+      AEGIS_TLS_ENABLED: "${AEGIS_TLS_ENABLE:-0}"
+    ports:
+      # Exposed strictly to host loopback so remote LAN peers cannot read local cache UI.
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - client_a_data:/data
+    networks:
+      - aegisfs_net
+    restart: unless-stopped
+
+  client-b:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.client
+    container_name: client-b
+    hostname: client-b
+    depends_on:
+      - coordinator
+    environment:
+      AEGIS_CLIENT_ID: "client-b"
+      AEGIS_COORD_HOST: "coordinator"
+      AEGIS_COORD_PORT: "9000"
+      AEGIS_DATA_DIR: "/data"
+      AEGIS_UI_BIND_IP: "0.0.0.0"
+      AEGIS_UI_PORT: "8082"
+      AEGIS_UI_WEB_DIR: "/app/web"
+      AEGIS_COORD_HTTP_URL: "http://localhost:8080"
+      AEGIS_CLIENT_TOKEN: "${AEGIS_CLIENT_TOKEN:-}"
+      AEGIS_TLS_ENABLE: "${AEGIS_TLS_ENABLE:-0}"
+      AEGIS_TLS_ENABLED: "${AEGIS_TLS_ENABLE:-0}"
+    ports:
+      - "127.0.0.1:8082:8082"
+    volumes:
+      - client_b_data:/data
+    networks:
+      - aegisfs_net
+    restart: unless-stopped
+
+networks:
+  aegisfs_net:
+    name: aegisfs_net
+    driver: bridge
+
+volumes:
+  coord_data:
+  storage1_data:
+  storage2_data:
+  storage3_data:
+  client_a_data:
+  client_b_data:
