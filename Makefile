@@ -14,7 +14,11 @@ COMMON_SRCS := \
 COMMON_OBJS := $(patsubst src/common/%.c,build/%.o,$(COMMON_SRCS))
 LIB_COMMON  := build/libaegis_common.a
 
-.PHONY: all check-headers test clean
+CLIENT_P4_SRCS := \
+	src/client/cache.c \
+	src/client/state.c
+
+.PHONY: all check-headers test test-cache clean
 
 all: $(LIB_COMMON)
 
@@ -32,6 +36,11 @@ test:
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(ASAN) $(COMMON_SRCS) tests/unit/test_common.c -o build/test_common $(LDFLAGS)
 	./build/test_common
+
+test-cache: $(LIB_COMMON)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(ASAN) $(CLIENT_P4_SRCS) tests/unit/test_cache.c $(LIB_COMMON) -o build/test_cache $(LDFLAGS) -lsqlite3
+	./build/test_cache
 
 clean:
 	rm -rf build
