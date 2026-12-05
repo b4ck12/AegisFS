@@ -169,11 +169,9 @@ static int copy_file_atomic(const char *src_path, const char *tmp_dir, const cha
             rc = ERR_DISK_IO;
             goto cleanup;
         }
-        md = NULL;
     } else {
         char discard[AEGIS_SHA256_HEX];
         (void)sha256_ctx_final(md, discard);
-        md = NULL;
     }
 
     if (rename(tmp_path, dest_path) != 0) {
