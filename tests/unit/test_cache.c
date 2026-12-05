@@ -49,6 +49,27 @@ static void make_temp_dir(char out[128]) {
     }
 }
 
+static int open_ephemeral_loopback_listener(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    struct sockaddr_in addr;
+
+    if (fd < 0) {
+        return -1;
+    }
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port        = 0;
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 typedef struct {
     int             listen_fd;
     uint16_t        port;
@@ -323,7 +344,7 @@ static int test_loopback_ping_download_poll_and_watch_push(void) {
     srv.server_version  = 1;
     srv.send_watch_push = true;
 
-    srv.listen_fd = net_listen("127.0.0.1", 0u, 8);
+    srv.listen_fd = open_ephemeral_loopback_listener();
     TEST_ASSERT(srv.listen_fd >= 0);
     TEST_ASSERT(getsockname(srv.listen_fd, (struct sockaddr *)&addr, &alen) == 0);
     srv.port    = ntohs(addr.sin_port);
