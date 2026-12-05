@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AegisFS 2.0 — Client &amp; Cluster Dashboard</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">A2</div>
+      <div>
+        <h1>AegisFS 2.0</h1>
+        <p class="subtitle">AFS-Inspired Distributed Filesystem &middot; Venus Client &amp; Vice Cluster Monitor</p>
+      </div>
+    </div>
+
+    <div class="topbar-status">
+      <div class="meta-chip">
+        <span class="meta-label">Client</span>
+        <strong id="hdr-client-id">—</strong>
+      </div>
+      <div class="meta-chip">
+        <span class="meta-label">Connectivity (Real Ping)</span>
+        <span id="hdr-state-badge" class="badge badge-neutral">CHECKING</span>
+      </div>
+      <div class="meta-chip">
+        <span class="meta-label">Last Ping</span>
+        <strong id="hdr-last-ping">—</strong>
+      </div>
+      <button id="btn-refresh" class="btn btn-primary" type="button">Refresh Now</button>
+      <button id="btn-auto" class="btn btn-ghost" type="button" aria-pressed="true">Auto: 2s</button>
+    </div>
+  </header>
+
+  <section id="offline-banner" class="banner banner-warn hidden" role="alert">
+    <strong>OFFLINE MODE ACTIVE:</strong>
+    <span>
+      Real <code>OP_PING</code> cannot reach Coordinator. Cached files remain readable below as
+      <code>STALE_UNVERIFIED</code> (&ldquo;may be outdated&rdquo;); uncached files are unavailable until reconnect.
+      Local uploads/edits persist safely in <code>pending/</code> and <code>local.db</code>.
+    </span>
+  </section>
+
+  <section id="coord-err-banner" class="banner banner-info hidden" role="status">
+    <strong>Coordinator Telemetry (:8080) Unreachable:</strong>
+    <span id="coord-err-msg">Local client Files and Sync Center remain fully operational.</span>
+  </section>
+
+  <nav class="tabs-bar" role="tablist" aria-label="Dashboard sections">
+    <div class="tabs-group">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="files" type="button">
+        Files <span id="tab-files-count" class="pill">0</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="sync" type="button">
+        Sync Center <span id="tab-sync-count" class="pill">0</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="cluster" type="button">
+        Overview &amp; Replica Map <span id="tab-nodes-count" class="pill">0/0</span>
+      </button>
+    </div>
+
+    <details class="coord-config">
+      <summary>Coordinator API Settings</summary>
+      <div class="coord-config-body">
+        <label>
+          Coordinator HTTP URL
+          <input id="cfg-coord-url" type="text" placeholder="http://localhost:8080">
+        </label>
+        <label>
+          Bearer Token (AWS / TLS)
+          <input id="cfg-token" type="password" placeholder="Optional locally; required on AWS">
+        </label>
+        <button id="btn-save-cfg" class="btn btn-primary" type="button">Apply</button>
+      </div>
+    </details>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: FILES -->
+    <section id="panel-files" class="tab-panel active" role="tabpanel">
+      <div class="kpi-grid">
+        <article class="kpi-card">
+          <span class="kpi-label">Local Cached Files</span>
+          <strong id="kpi-cache-total" class="kpi-value">0</strong>
+          <span id="kpi-cache-sub" class="kpi-sub">Whole-file Venus cache</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Valid Cache</span>
+          <strong id="kpi-cache-valid" class="kpi-value text-ok">0</strong>
+          <span class="kpi-sub">Zero-RPC local reads</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Stale / Invalidated</span>
+          <strong id="kpi-cache-stale" class="kpi-value text-warn">0</strong>
+          <span class="kpi-sub">Needs re-fetch when online</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Shared Cluster Files</span>
+          <strong id="kpi-cluster-files" class="kpi-value">—</strong>
+          <span id="kpi-cluster-sub" class="kpi-sub">From Coordinator /api/files</span>
+        </article>
+      </div>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Local Venus Cache (<code>local.db</code> &rarr; <code>cache/</code>)</h2>
+            <p class="card-desc">Always available even during 300s network disconnect. Verified by SHA-256.</p>
+          </div>
+          <span id="local-files-updated" class="muted"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Logical File Name</th>
+                <th>Version</th>
+                <th>Size</th>
+                <th>Cache State</th>
+                <th>SHA-256 Digest</th>
+                <th>Updated</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-local-files">
+              <tr><td colspan="6" class="empty-cell">Loading local cache&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Shared Cluster Namespace (Coordinator <code>/api/files</code>)</h2>
+            <p class="card-desc">Authoritative Vice metadata &amp; RF=2 replica placement across Storage Nodes.</p>
+          </div>
+          <span id="cluster-files-status" class="badge badge-neutral">WAITING</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Logical File Name</th>
+                <th>Version</th>
+                <th>Size</th>
+                <th>Health</th>
+                <th>Replicas (RF=2)</th>
+                <th>Local Cache</th>
+                <th>SHA-256 Digest</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-cluster-files">
+              <tr><td colspan="7" class="empty-cell">Waiting for Coordinator telemetry&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- TAB 2: SYNC CENTER -->
+    <section id="panel-sync" class="tab-panel" role="tabpanel">
+      <div class="kpi-grid">
+        <article class="kpi-card">
+          <span class="kpi-label">Connection State</span>
+          <strong id="kpi-sync-state" class="kpi-value">—</strong>
+          <span id="kpi-sync-endpoint" class="kpi-sub">Real OP_PING heartbeat</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Pending / In-Flight</span>
+          <strong id="kpi-sync-pending" class="kpi-value text-warn">0</strong>
+          <span class="kpi-sub">Persisted in pending/ + local.db</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Synced Operations</span>
+          <strong id="kpi-sync-synced" class="kpi-value text-ok">0</strong>
+          <span class="kpi-sub">Committed &amp; cleaned safely</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Conflicts Preserved</span>
+          <strong id="kpi-sync-conflict" class="kpi-value text-err">0</strong>
+          <span class="kpi-sub">Kept alongside v2 (zero data loss)</span>
+        </article>
+      </div>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Offline Operation Queue (<code>pending_ops</code>)</h2>
+            <p class="card-desc">
+              FIFO queue surviving client restarts. Queued files are never deleted until Coordinator returns
+              <code>COMMITTED</code>, <code>DEDUP</code>, or <code>CONFLICT</code>.
+            </p>
+          </div>
+          <span id="local-queue-updated" class="muted"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Operation ID</th>
+                <th>Type</th>
+                <th>File Name</th>
+                <th>Base Ver</th>
+                <th>Size</th>
+                <th>Sync State</th>
+                <th>Conflict / Status Note</th>
+                <th>Created</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-queue">
+              <tr><td colspan="8" class="empty-cell">Loading offline queue&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- TAB 3: OVERVIEW / REPLICA MAP -->
+    <section id="panel-cluster" class="tab-panel" role="tabpanel">
+      <div class="kpi-grid">
+        <article class="kpi-card">
+          <span class="kpi-label">Coordinator (Vice)</span>
+          <strong id="kpi-coord-health" class="kpi-value">—</strong>
+          <span id="kpi-coord-url-sub" class="kpi-sub">Telemetry API</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Storage Nodes Alive</span>
+          <strong id="kpi-nodes-alive" class="kpi-value text-ok">—</strong>
+          <span id="kpi-nodes-offline" class="kpi-sub">3s heartbeat &middot; 3 misses = OFFLINE</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Total Shared Files</span>
+          <strong id="kpi-coord-files" class="kpi-value">—</strong>
+          <span class="kpi-sub">Whole-file RF=2 replication</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Degraded Files</span>
+          <strong id="kpi-coord-degraded" class="kpi-value text-warn">—</strong>
+          <span class="kpi-sub">Auto-healed by Repair Worker</span>
+        </article>
+      </div>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Storage Tier &amp; Replica Map (3 Nodes &middot; RF = 2)</h2>
+            <p class="card-desc">Live node liveness, free disk capacity, and hosted file replicas.</p>
+          </div>
+          <span id="cluster-nodes-updated" class="muted"></span>
+        </div>
+        <div id="nodes-grid" class="nodes-grid">
+          <div class="empty-cell">Waiting for Coordinator <code>/api/nodes</code>&hellip;</div>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Real-Time Audit &amp; Self-Healing Event Log (<code>/api/events</code>)</h2>
+            <p class="card-desc">Timestamped commits, AFS callback invalidations, conflicts, node drops, and RF=2 repairs.</p>
+          </div>
+          <span id="events-count-label" class="muted"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Event</th>
+                <th>Origin</th>
+                <th>File / Version</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-events">
+              <tr><td colspan="5" class="empty-cell">Waiting for Coordinator events&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>AegisFS 2.0 &middot; C11 Binary RPC + SQLite WAL + Whole-File RF=2</span>
+    <span id="footer-tick">Last refresh: —</span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>
