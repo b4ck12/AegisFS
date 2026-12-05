@@ -279,12 +279,20 @@ static bool api_loopback(const char *ip) {
     return strcmp(ip, "127.0.0.1") == 0 || strcasecmp(ip, "localhost") == 0;
 }
 
+static bool api_allow_local_insecure_bind(void) {
+    const char *value = getenv("AEGIS_HTTP_ALLOW_INSECURE_BIND");
+
+    return value != NULL &&
+           (strcmp(value, "1") == 0 || strcasecmp(value, "true") == 0);
+}
+
 void *coord_http_api_thread(void *coord_ctx) {
     coord_ctx_t *ctx = coord_ctx;
     aegis_config_t config;
     sqlite3 *db = NULL;
     SSL_CTX *tls = NULL;
     char db_path[PATH_MAX];
+    bool insecure_local_bind;
     int listener = -1;
     int sqlite_rc;
     int rc;
@@ -297,10 +305,17 @@ void *coord_http_api_thread(void *coord_ctx) {
     } else if (aegis_load_config(&config) != AEGIS_OK) {
         return NULL;
     }
+    insecure_local_bind = !config.tls_enabled && config.auth_token[0] == '\0' &&
+                          api_allow_local_insecure_bind();
     if (!api_loopback(config.bind_ip) &&
-        (!config.tls_enabled || config.auth_token[0] == '\0')) {
+        (!config.tls_enabled || config.auth_token[0] == '\0') &&
+        !insecure_local_bind) {
         AEGIS_LOG_ERR("api: public bind requires TLS and AEGIS_CLIENT_TOKEN");
         return NULL;
+    }
+    if (!api_loopback(config.bind_ip) && insecure_local_bind) {
+        AEGIS_LOG_WARN("api: AEGIS_HTTP_ALLOW_INSECURE_BIND enabled; "
+                       "keep unauthenticated HTTP on a local Docker network only");
     }
     if (api_db_path(db_path, sizeof(db_path),
                     ctx != NULL ? ctx->data_dir : NULL) != AEGIS_OK) return NULL;
