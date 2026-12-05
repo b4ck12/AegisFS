@@ -468,11 +468,12 @@ kbd {
 }
 
 .cfg-popover {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + 8px);
-  z-index: 40;
-  width: 288px;
+  position: fixed;
+  left: 14px;
+  bottom: 112px;
+  z-index: 90;
+  width: 296px;
+  max-width: calc(100vw - 28px);
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 8px;
