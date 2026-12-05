@@ -1459,6 +1459,10 @@
 
   renderPingSpark();
   setupControls();
+  const initHash = String(window.location.hash || "").replace(/^#/, "");
+  if (TAB_TITLES[initHash]) {
+    switchTab(initHash);
+  }
   refreshAll();
   startTimer();
 })();
