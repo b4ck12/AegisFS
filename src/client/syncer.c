@@ -1,5 +1,5 @@
 
-#include "aegis_common.h"
+#include "aegis_client_internal.h"
 
 #include <sqlite3.h>
 #include <stdint.h>
@@ -7,6 +7,12 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/file.h>
+#include <time.h>
+#include <unistd.h>
 
 static int syncer_copy_column(
     sqlite3_stmt *stmt,
@@ -665,6 +671,11 @@ int syncer_recv_upload_result(
             result = syncer_decode_file_meta(
                 &response.committed_file
             );
+            if (result == AEGIS_OK &&
+                response.status == OP_STATUS_DEDUP &&
+                response.conflict_file.file_id[0] != '\0') {
+                result = syncer_decode_file_meta(&response.conflict_file);
+            }
             break;
 
         case OP_STATUS_CONFLICT:
@@ -739,4 +750,207 @@ int syncer_send_auth(
         &auth,
         (uint32_t)sizeof(auth)
     );
+}
+static int syncer_refresh_cache(client_ctx_t *ctx, const char *name)
+{
+    char path[AEGIS_CLIENT_MAX_PATH_BUF];
+    int length = snprintf(path, sizeof(path), "%s/sync-XXXXXX", ctx->tmp_dir);
+    if (length < 0 || (size_t)length >= sizeof(path)) {
+        return ERR_INVALID_ARG;
+    }
+
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        return ERR_DISK_IO;
+    }
+
+    bool stale = false;
+    int rc = close(fd) == 0
+        ? cache_read_file(ctx, name, path, true, NULL, &stale)
+        : ERR_DISK_IO;
+    if (unlink(path) != 0 && errno != ENOENT) {
+        AEGIS_LOG_WARN("Cannot remove temporary sync download: %s", path);
+    }
+    return rc == AEGIS_OK && stale ? ERR_UNAVAILABLE_OFFLINE : rc;
+}
+
+int syncer_run_once(client_ctx_t *ctx)
+{
+    rpc_upload_start_t upload = {0};
+    rpc_upload_result_t response = {0};
+    aegis_conn_t conn = {0};
+    char path[AEGIS_CLIENT_MAX_PATH_BUF];
+    char lock_path[AEGIS_CLIENT_MAX_PATH_BUF];
+    int lock_fd = -1;
+    int rc;
+
+    if (ctx == NULL || ctx->db == NULL) {
+        return ERR_INVALID_ARG;
+    }
+    if (!state_is_online(ctx)) {
+        return ERR_UNAVAILABLE_OFFLINE;
+    }
+
+    int length = snprintf(lock_path, sizeof(lock_path), "%s/sync.lock", ctx->data_dir);
+    if (length < 0 || (size_t)length >= sizeof(lock_path)) {
+        return ERR_INVALID_ARG;
+    }
+    lock_fd = open(lock_path, O_CREAT | O_CLOEXEC | O_RDWR, 0600);
+    if (lock_fd < 0) {
+        return ERR_DISK_IO;
+    }
+
+    /* CLI commands and the daemon share local.db across processes. A crash
+       releases the lock so the next worker can replay the same operation ID. */
+    do {
+        rc = flock(lock_fd, LOCK_EX);
+    } while (rc < 0 && errno == EINTR);
+    if (rc != 0) {
+        rc = ERR_DISK_IO;
+        goto cleanup;
+    }
+
+    if (pthread_mutex_lock(&ctx->db_mutex) != 0) {
+        rc = ERR_DB_IO;
+        goto cleanup;
+    }
+    rc = syncer_recover_inflight(ctx->db);
+    if (rc == AEGIS_OK) {
+        rc = syncer_claim_next(ctx->db, &upload, path);
+    }
+    if (pthread_mutex_unlock(&ctx->db_mutex) != 0) {
+        rc = ERR_DB_IO;
+    }
+    if (rc != AEGIS_OK) {
+        goto cleanup;
+    }
+
+    length = snprintf(upload.client_id, sizeof(upload.client_id), "%s", ctx->client_id);
+    if (length <= 0 || (size_t)length >= sizeof(upload.client_id)) {
+        rc = ERR_INVALID_ARG;
+        goto cleanup;
+    }
+
+    rc = state_connect_and_auth(ctx, AEGIS_CLIENT_PING_TIMEOUT_MS, &conn);
+    if (rc != AEGIS_OK) {
+        goto cleanup;
+    }
+    uint64_t request_id = state_next_req_id(ctx);
+    rc = syncer_send_upload(&conn, &upload, path, request_id);
+    if (rc == AEGIS_OK) {
+        rc = syncer_recv_upload_result(&conn, request_id, &response);
+    }
+    net_conn_close(&conn);
+    if (rc != AEGIS_OK) {
+        /* ERR_NOT_FOUND from an RPC is distinct from an empty queue. */
+        if (rc == ERR_NOT_FOUND) {
+            rc = ERR_NET_TIMEOUT;
+        }
+        goto cleanup;
+    }
+    if (response.status == OP_STATUS_ERROR) {
+        AEGIS_LOG_WARN("Coordinator rejected queued upload: %s", response.message);
+        rc = ERR_REPLICA_FAILED;
+        goto cleanup;
+    }
+
+    bool conflict = response.status == OP_STATUS_CONFLICT ||
+        (response.status == OP_STATUS_DEDUP && response.conflict_file.file_id[0] != '\0');
+    const aegis_file_meta_t *meta = conflict
+        ? &response.conflict_file : &response.committed_file;
+    if (strcmp(upload.expected_sha256, meta->sha256) == 0) {
+        rc = cache_put_local(ctx, meta, path);
+    } else {
+        /* A dedup response can describe a version newer than the staged bytes. */
+        rc = syncer_refresh_cache(ctx, meta->name);
+    }
+    if (rc == AEGIS_OK && conflict) {
+        rc = syncer_refresh_cache(ctx, upload.name);
+    }
+    if (rc != AEGIS_OK) {
+        if (rc == ERR_NOT_FOUND) {
+            rc = ERR_NET_TIMEOUT;
+        }
+        goto cleanup;
+    }
+
+    if (pthread_mutex_lock(&ctx->db_mutex) != 0) {
+        rc = ERR_DB_IO;
+        goto cleanup;
+    }
+    rc = syncer_finish_operation(ctx->db, upload.operation_id,
+                                 conflict ? OP_STATUS_CONFLICT : response.status,
+                                 conflict ? meta->name : NULL);
+    if (pthread_mutex_unlock(&ctx->db_mutex) != 0 || rc == ERR_NOT_FOUND) {
+        rc = ERR_DB_IO;
+    }
+    if (rc == AEGIS_OK && unlink(path) != 0 && errno != ENOENT) {
+        AEGIS_LOG_WARN("Cannot remove acknowledged pending file: %s", path);
+    }
+
+cleanup:
+    if (lock_fd >= 0 && close(lock_fd) != 0 && rc == AEGIS_OK) {
+        rc = ERR_DISK_IO;
+    }
+    return rc;
+}
+
+void *syncer_thread(void *client_ctx)
+{
+    client_ctx_t *ctx = client_ctx;
+    unsigned int retry_count = 0;
+
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    for (;;) {
+        if (pthread_mutex_lock(&ctx->state_mutex) != 0) {
+            break;
+        }
+        int rc = 0;
+        while (ctx->running && !ctx->is_online && rc == 0) {
+            rc = pthread_cond_wait(&ctx->sync_cond, &ctx->state_mutex);
+        }
+        bool running = ctx->running != 0;
+        if (pthread_mutex_unlock(&ctx->state_mutex) != 0 || !running || rc != 0) {
+            break;
+        }
+
+        rc = syncer_run_once(ctx);
+        if (rc == AEGIS_OK) {
+            retry_count = 0;
+            continue;
+        }
+
+        unsigned int delay = AEGIS_CLIENT_PING_INTERVAL_S;
+        if (rc == ERR_NOT_FOUND || rc == ERR_UNAVAILABLE_OFFLINE) {
+            retry_count = 0;
+        } else {
+            delay = syncer_backoff_seconds(retry_count);
+            if (retry_count < 5u) {
+                ++retry_count;
+            }
+            AEGIS_LOG_WARN("Queued upload will retry (error %d, delay %us)", rc, delay);
+        }
+
+        struct timespec deadline = {0};
+        if (clock_gettime(CLOCK_REALTIME, &deadline) != 0 ||
+            pthread_mutex_lock(&ctx->state_mutex) != 0) {
+            break;
+        }
+        deadline.tv_sec += delay;
+        rc = 0;
+        while (ctx->running && ctx->is_online && rc == 0) {
+            rc = pthread_cond_timedwait(&ctx->sync_cond, &ctx->state_mutex, &deadline);
+            if (rc == 0 && retry_count == 0) {
+                break;
+            }
+        }
+        if (pthread_mutex_unlock(&ctx->state_mutex) != 0 ||
+            (rc != 0 && rc != ETIMEDOUT)) {
+            break;
+        }
+    }
+    return NULL;
 }

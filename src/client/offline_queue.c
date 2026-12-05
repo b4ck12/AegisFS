@@ -1,4 +1,4 @@
-#include "aegis_common.h"
+#include "aegis_client_internal.h"
 
 #include <sqlite3.h>
 #include <stdio.h>
@@ -382,14 +382,14 @@ cleanup:
     return result;
 }
 
-
-int queue_enqueue_local(
+static int queue_enqueue_local_impl(
     sqlite3 *db,
     const char *pending_dir,
     const char *local_src,
     const char *dfs_name,
     int64_t base_version,
-    char op_id_out[AEGIS_UUID_STR_LEN])
+    char op_id_out[AEGIS_UUID_STR_LEN],
+    pthread_mutex_t *db_mutex)
 {
     sqlite3_stmt *stmt = NULL;
 
@@ -402,6 +402,7 @@ int queue_enqueue_local(
     bool transaction_started = false;
     bool staged = false;
     bool insert_attempted = false;
+    bool db_locked = false;
 
     int result;
     int rc;
@@ -453,6 +454,16 @@ int queue_enqueue_local(
 
     staged = true;
     result = ERR_DB_IO;
+
+    /* Keep file staging and SHA-256 outside the database mutex. */
+    if (db_mutex != NULL) {
+        if (pthread_mutex_lock(db_mutex) != 0) {
+            result = ERR_DB_IO;
+            goto cleanup;
+        }
+
+        db_locked = true;
+    }
 
     rc = sqlite3_exec(
         db, "BEGIN IMMEDIATE;",
@@ -558,6 +569,15 @@ cleanup:
         }
     }
 
+    if (db_locked) {
+        if (pthread_mutex_unlock(db_mutex) != 0) {
+            AEGIS_LOG_ERR(
+                "Cannot unlock client database mutex"
+            );
+            result = ERR_DB_IO;
+        }
+    }
+
     /*
      * Preserve staged data if the database outcome
      * might be uncertain after an attempted insert.
@@ -575,14 +595,61 @@ cleanup:
     return result;
 }
 
-int queue_latest_local_path(
+/* Legacy API for existing unit tests. */
+int queue_enqueue_local(
+    sqlite3 *db,
+    const char *pending_dir,
+    const char *local_src,
+    const char *dfs_name,
+    int64_t base_version,
+    char op_id_out[AEGIS_UUID_STR_LEN])
+{
+    return queue_enqueue_local_impl(
+        db,
+        pending_dir,
+        local_src,
+        dfs_name,
+        base_version,
+        op_id_out,
+        NULL
+    );
+}
+
+/* Person 5 API defined in aegis_client_internal.h. */
+int queue_enqueue_upload(
+    client_ctx_t *ctx,
+    const char *local_src,
+    const char *dfs_name,
+    int64_t base_version,
+    char op_id_out[AEGIS_UUID_STR_LEN])
+{
+    if (ctx == NULL ||
+        ctx->db == NULL ||
+        ctx->pending_dir[0] == '\0') {
+        return ERR_INVALID_ARG;
+    }
+
+    return queue_enqueue_local_impl(
+        ctx->db,
+        ctx->pending_dir,
+        local_src,
+        dfs_name,
+        base_version,
+        op_id_out,
+        &ctx->db_mutex
+    );
+}
+
+static int queue_latest_local_path_impl(
     sqlite3 *db,
     const char *dfs_name,
-    char path_out[512])
+    char path_out[512],
+    pthread_mutex_t *db_mutex)
 {
     sqlite3_stmt *stmt = NULL;
     int result = ERR_DB_IO;
     int rc;
+    bool db_locked = false;
 
     const char *sql =
         "SELECT pending_path FROM pending_ops "
@@ -606,6 +673,14 @@ int queue_latest_local_path(
     }
 
     result = ERR_DB_IO;
+    if (db_mutex != NULL) {
+        if (pthread_mutex_lock(db_mutex) != 0) {
+            result = ERR_DB_IO;
+            goto cleanup;
+        }
+
+        db_locked = true;
+    }
 
     rc = sqlite3_prepare_v2(
         db, sql, -1, &stmt, NULL
@@ -661,10 +736,50 @@ cleanup:
             result = ERR_DB_IO;
         }
     }
+    if (db_locked) {
+        if (pthread_mutex_unlock(db_mutex) != 0) {
+            AEGIS_LOG_ERR(
+                "Cannot unlock client database mutex"
+            );
+            result = ERR_DB_IO;
+        }
+    }
 
     if (result != AEGIS_OK) {
         path_out[0] = '\0';
     }
 
     return result;
+}
+
+/* Legacy API for existing unit tests. */
+int queue_latest_local_path(
+    sqlite3 *db,
+    const char *dfs_name,
+    char path_out[512])
+{
+    return queue_latest_local_path_impl(
+        db,
+        dfs_name,
+        path_out,
+        NULL
+    );
+}
+
+/* Person 5 API defined in aegis_client_internal.h. */
+int queue_latest_pending_path(
+    client_ctx_t *ctx,
+    const char *dfs_name,
+    char path_out[AEGIS_CLIENT_MAX_PATH_BUF])
+{
+    if (ctx == NULL || ctx->db == NULL) {
+        return ERR_INVALID_ARG;
+    }
+
+    return queue_latest_local_path_impl(
+        ctx->db,
+        dfs_name,
+        path_out,
+        &ctx->db_mutex
+    );
 }
