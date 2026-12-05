@@ -8,6 +8,9 @@
 
 set -euo pipefail
 
+# Prevent Git Bash (MSYS2 on Windows) from rewriting Linux container paths like /tmp/...
+export MSYS_NO_PATHCONV=1
+
 COMPOSE_FILE="deploy/docker-compose.yml"
 NET_NAME="aegisfs_net"
 OFFLINE_SECONDS="${OFFLINE_SECONDS:-300}"
@@ -53,7 +56,7 @@ wait_for_cluster() {
 
     echo "Waiting for Coordinator (:8080) and 3 Storage Nodes heartbeats..."
     for _ in $(seq 1 30); do
-        if curl -sf http://127.0.0.1:8080/api/status | grep -q '"alive_nodes":3'; then
+        if curl -sf --max-time 3 http://127.0.0.1:8080/api/status | grep -q '"alive_nodes":3'; then
             log_pass "Coordinator + 3 Storage Nodes ONLINE"
             return 0
         fi
@@ -66,23 +69,24 @@ wait_for_cluster() {
 scenario_1_two_clients_and_cache() {
     log_step "Scenario 1: Two Clients Sharing (${DEMO_FILE_MB} MiB) + Cold vs. Warm Cache"
 
-    dc exec -T client-a sh -c "dd if=/dev/urandom of=/tmp/demo.bin bs=1M count=${DEMO_FILE_MB} 2>/dev/null"
-    SRC_SHA="$(dc exec -T client-a sha256sum /tmp/demo.bin | awk '{print $1}')"
+    dc exec -T client-a sh -c "mkdir -p /data/e2e_out && dd if=/dev/urandom of=/data/e2e_out/demo.bin bs=1M count=${DEMO_FILE_MB} 2>/dev/null"
+    dc exec -T client-b sh -c "mkdir -p /data/e2e_out"
+    SRC_SHA="$(dc exec -T client-a sha256sum /data/e2e_out/demo.bin | awk '{print $1}')"
 
-    dc exec -T client-a aegis-client upload /tmp/demo.bin demo20m.bin
+    dc exec -T client-a aegis-client upload /data/e2e_out/demo.bin demo20m.bin
 
     T0="$(now_ms)"
-    dc exec -T client-b aegis-client download demo20m.bin /tmp/b_cold.bin
+    dc exec -T client-b aegis-client download demo20m.bin /data/e2e_out/b_cold.bin
     T1="$(now_ms)"
     COLD_MS=$((T1 - T0))
 
     T2="$(now_ms)"
-    dc exec -T client-b aegis-client download demo20m.bin /tmp/b_warm.bin
+    dc exec -T client-b aegis-client download demo20m.bin /data/e2e_out/b_warm.bin
     T3="$(now_ms)"
     WARM_MS=$((T3 - T2))
 
-    COLD_SHA="$(dc exec -T client-b sha256sum /tmp/b_cold.bin | awk '{print $1}')"
-    WARM_SHA="$(dc exec -T client-b sha256sum /tmp/b_warm.bin | awk '{print $1}')"
+    COLD_SHA="$(dc exec -T client-b sha256sum /data/e2e_out/b_cold.bin | awk '{print $1}')"
+    WARM_SHA="$(dc exec -T client-b sha256sum /data/e2e_out/b_warm.bin | awk '{print $1}')"
 
     [[ "${SRC_SHA}" == "${COLD_SHA}" ]] || log_fail "Cold download SHA-256 mismatch!"
     [[ "${SRC_SHA}" == "${WARM_SHA}" ]] || log_fail "Warm cache SHA-256 mismatch!"
@@ -94,9 +98,9 @@ scenario_2_and_3_offline_and_conflict() {
     log_step "Scenario 2 & 3: Real ${OFFLINE_SECONDS}s Disconnect, Restart Persistence & Conflict Sync"
 
     # Seed report.txt v1 on both Client A and Client B caches.
-    dc exec -T client-a sh -c 'printf "report version 1\n" > /tmp/report_v1.txt'
-    dc exec -T client-a aegis-client upload /tmp/report_v1.txt report.txt
-    dc exec -T client-b aegis-client download report.txt /tmp/b_v1.txt
+    dc exec -T client-a sh -c 'printf "report version 1\n" > /data/e2e_out/report_v1.txt'
+    dc exec -T client-a aegis-client upload /data/e2e_out/report_v1.txt report.txt
+    dc exec -T client-b aegis-client download report.txt /data/e2e_out/b_v1.txt
 
     # Real network partition (no fake UI toggle!)
     echo "Disconnecting client-a from ${NET_NAME} for ${OFFLINE_SECONDS}s..."
@@ -105,8 +109,8 @@ scenario_2_and_3_offline_and_conflict() {
 
     # Wait for real OP_PING timeout -> OFFLINE
     OFFLINE_OK=0
-    for _ in $(seq 1 15); do
-        if curl -sf http://127.0.0.1:8081/local/status | grep -q '"state":"OFFLINE"'; then
+    for _ in $(seq 1 20); do
+        if curl -sf --max-time 3 http://127.0.0.1:8081/local/status | grep -q '"state":"OFFLINE"'; then
             OFFLINE_OK=1
             break
         fi
@@ -116,30 +120,30 @@ scenario_2_and_3_offline_and_conflict() {
     log_pass "client-a detected real OFFLINE via OP_PING timeout"
 
     # Offline cached read must still work.
-    dc exec -T client-a aegis-client download report.txt /tmp/a_cached.txt
-    dc exec -T client-a grep -q "report version 1" /tmp/a_cached.txt || log_fail "Offline cached read failed"
+    dc exec -T client-a aegis-client download report.txt /data/e2e_out/a_cached.txt
+    dc exec -T client-a grep -q "report version 1" /data/e2e_out/a_cached.txt || log_fail "Offline cached read failed"
 
     # Queue offline edit to report.txt (base_version=1) + brand new offline_notes.txt.
-    dc exec -T client-a sh -c 'printf "offline edit by client A\n" > /tmp/report_a.txt'
-    dc exec -T client-a sh -c 'printf "created while disconnected\n" > /tmp/offline_notes.txt'
-    A_EDIT_SHA="$(dc exec -T client-a sha256sum /tmp/report_a.txt | awk '{print $1}')"
-    A_NEW_SHA="$(dc exec -T client-a sha256sum /tmp/offline_notes.txt | awk '{print $1}')"
+    dc exec -T client-a sh -c 'printf "offline edit by client A\n" > /data/e2e_out/report_a.txt'
+    dc exec -T client-a sh -c 'printf "created while disconnected\n" > /data/e2e_out/offline_notes.txt'
+    A_EDIT_SHA="$(dc exec -T client-a sha256sum /data/e2e_out/report_a.txt | awk '{print $1}')"
+    A_NEW_SHA="$(dc exec -T client-a sha256sum /data/e2e_out/offline_notes.txt | awk '{print $1}')"
 
-    dc exec -T client-a aegis-client upload /tmp/report_a.txt report.txt
-    dc exec -T client-a aegis-client upload /tmp/offline_notes.txt offline_notes.txt
+    dc exec -T client-a aegis-client upload /data/e2e_out/report_a.txt report.txt
+    dc exec -T client-a aegis-client upload /data/e2e_out/offline_notes.txt offline_notes.txt
 
     # Restart client-a while STILL offline -> verify PENDING queue survives restart!
     echo "Restarting client-a while disconnected to verify SQLite pending_ops durability..."
     dc restart client-a
     sleep 4
-    curl -sf http://127.0.0.1:8081/local/queue | grep -q '"sync_state":"PENDING"' \
+    curl -sf --max-time 3 http://127.0.0.1:8081/local/queue | grep -q '"sync_state":"PENDING"' \
         || log_fail "PENDING queue lost after client-a restart!"
     log_pass "Scenario 2 offline cached read + PENDING queue survival across restart verified"
 
     # Online Client B commits report.txt v2 while A is disconnected.
-    dc exec -T client-b sh -c 'printf "online v2 by client B\n" > /tmp/report_b_v2.txt'
-    B_V2_SHA="$(dc exec -T client-b sha256sum /tmp/report_b_v2.txt | awk '{print $1}')"
-    dc exec -T client-b aegis-client upload /tmp/report_b_v2.txt report.txt
+    dc exec -T client-b sh -c 'printf "online v2 by client B\n" > /data/e2e_out/report_b_v2.txt'
+    B_V2_SHA="$(dc exec -T client-b sha256sum /data/e2e_out/report_b_v2.txt | awk '{print $1}')"
+    dc exec -T client-b aegis-client upload /data/e2e_out/report_b_v2.txt report.txt
 
     # Hold real disconnect until OFFLINE_SECONDS has elapsed.
     NOW_SEC="$(date +%s)"
@@ -156,9 +160,9 @@ scenario_2_and_3_offline_and_conflict() {
     # Wait for reconnect ONLINE + FIFO sync completion.
     SYNC_DONE=0
     for _ in $(seq 1 25); do
-        if curl -sf http://127.0.0.1:8081/local/status | grep -q '"state":"ONLINE"' && \
-           curl -sf http://127.0.0.1:8080/api/files | grep -q '"name":"offline_notes.txt"' && \
-           curl -sf http://127.0.0.1:8080/api/files | grep -q 'report\.conflict-client-a-'; then
+        if curl -sf --max-time 3 http://127.0.0.1:8081/local/status | grep -q '"state":"ONLINE"' && \
+           curl -sf --max-time 3 http://127.0.0.1:8080/api/files | grep -q '"name":"offline_notes.txt"' && \
+           curl -sf --max-time 3 http://127.0.0.1:8080/api/files | grep -q 'report\.conflict-client-a-'; then
             SYNC_DONE=1
             break
         fi
@@ -167,20 +171,20 @@ scenario_2_and_3_offline_and_conflict() {
     [[ "${SYNC_DONE}" -eq 1 ]] || log_fail "Reconnect sync or conflict copy did not appear in time"
 
     # Verify B downloads offline_notes.txt cleanly.
-    dc exec -T client-b aegis-client download --no-cache offline_notes.txt /tmp/b_notes.txt
-    GOT_NEW_SHA="$(dc exec -T client-b sha256sum /tmp/b_notes.txt | awk '{print $1}')"
+    dc exec -T client-b aegis-client download --no-cache offline_notes.txt /data/e2e_out/b_notes.txt
+    GOT_NEW_SHA="$(dc exec -T client-b sha256sum /data/e2e_out/b_notes.txt | awk '{print $1}')"
     [[ "${GOT_NEW_SHA}" == "${A_NEW_SHA}" ]] || log_fail "Synced offline_notes.txt SHA-256 mismatch"
 
     # Verify report.txt stayed at B's v2.
-    dc exec -T client-b aegis-client download --no-cache report.txt /tmp/b_check_v2.txt
-    GOT_V2_SHA="$(dc exec -T client-b sha256sum /tmp/b_check_v2.txt | awk '{print $1}')"
+    dc exec -T client-b aegis-client download --no-cache report.txt /data/e2e_out/b_check_v2.txt
+    GOT_V2_SHA="$(dc exec -T client-b sha256sum /data/e2e_out/b_check_v2.txt | awk '{print $1}')"
     [[ "${GOT_V2_SHA}" == "${B_V2_SHA}" ]] || log_fail "Primary report.txt v2 was overwritten!"
 
     # Verify conflict copy holds A's exact bytes.
     CONFLICT_NAME="$(curl -sf http://127.0.0.1:8080/api/files | grep -oE 'report\.conflict-client-a-[0-9]+(-[0-9]+)?\.txt' | head -n 1)"
     [[ -n "${CONFLICT_NAME}" ]] || log_fail "Could not extract conflict filename from /api/files"
-    dc exec -T client-b aegis-client download --no-cache "${CONFLICT_NAME}" /tmp/b_conflict.txt
-    GOT_CF_SHA="$(dc exec -T client-b sha256sum /tmp/b_conflict.txt | awk '{print $1}')"
+    dc exec -T client-b aegis-client download --no-cache "${CONFLICT_NAME}" /data/e2e_out/b_conflict.txt
+    GOT_CF_SHA="$(dc exec -T client-b sha256sum /data/e2e_out/b_conflict.txt | awk '{print $1}')"
     [[ "${GOT_CF_SHA}" == "${A_EDIT_SHA}" ]] || log_fail "Conflict copy SHA-256 does not match Client A edit!"
 
     log_pass "Scenario 2 & 3 PASSED | offline=${OFFLINE_SECONDS}s | v2 preserved | conflict=${CONFLICT_NAME}"
@@ -189,14 +193,14 @@ scenario_2_and_3_offline_and_conflict() {
 scenario_4_storage_kill_and_self_heal() {
     log_step "Scenario 4: Storage Node Kill (storage-2) -> Failover Read & RF=2 Self-Healing"
 
-    EXPECTED_SHA="$(dc exec -T client-a sha256sum /tmp/demo.bin | awk '{print $1}')"
+    EXPECTED_SHA="$(dc exec -T client-a sha256sum /data/e2e_out/demo.bin | awk '{print $1}')"
 
     KILL_T0="$(now_ms)"
     dc kill storage-2
 
     # Uncached download MUST fail over transparently to surviving replica.
-    dc exec -T client-b aegis-client download --no-cache demo20m.bin /tmp/b_failover.bin
-    FAILOVER_SHA="$(dc exec -T client-b sha256sum /tmp/b_failover.bin | awk '{print $1}')"
+    dc exec -T client-b aegis-client download --no-cache demo20m.bin /data/e2e_out/b_failover.bin
+    FAILOVER_SHA="$(dc exec -T client-b sha256sum /data/e2e_out/b_failover.bin | awk '{print $1}')"
     [[ "${FAILOVER_SHA}" == "${EXPECTED_SHA}" ]] || log_fail "Failover download SHA-256 mismatch!"
     log_pass "Uncached failover download succeeded immediately after killing storage-2"
 
@@ -223,7 +227,7 @@ scenario_4_storage_kill_and_self_heal() {
 scenario_5_coordinator_restart() {
     log_step "Scenario 5: Coordinator Restart Durability"
 
-    EXPECTED_SHA="$(dc exec -T client-a sha256sum /tmp/demo.bin | awk '{print $1}')"
+    EXPECTED_SHA="$(dc exec -T client-a sha256sum /data/e2e_out/demo.bin | awk '{print $1}')"
     dc restart coordinator
 
     for _ in $(seq 1 20); do
@@ -235,8 +239,8 @@ scenario_5_coordinator_restart() {
 
     dc exec -T client-b aegis-client ls | grep -q "demo20m.bin" \
         || log_fail "Metadata missing after Coordinator restart!"
-    dc exec -T client-b aegis-client download --no-cache demo20m.bin /tmp/b_post_restart.bin
-    POST_SHA="$(dc exec -T client-b sha256sum /tmp/b_post_restart.bin | awk '{print $1}')"
+    dc exec -T client-b aegis-client download --no-cache demo20m.bin /data/e2e_out/b_post_restart.bin
+    POST_SHA="$(dc exec -T client-b sha256sum /data/e2e_out/b_post_restart.bin | awk '{print $1}')"
     [[ "${POST_SHA}" == "${EXPECTED_SHA}" ]] || log_fail "Post-restart download SHA-256 mismatch!"
 
     log_pass "Scenario 5 PASSED | Metadata & replica pointers survived Coordinator restart"

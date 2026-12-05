@@ -71,7 +71,7 @@ endif
         docker-up docker-down test-e2e test-e2e-fast clean
 
 all: $(LIB_COMMON) build/ui_http.o $(AVAILABLE_BINS)
-	@echo "Built libaegis_common.a + ui_http.o."
+	@echo "Built libaegis_common.a + ui_http.o $(if $(AVAILABLE_BINS),+ $(AVAILABLE_BINS),)."
 	@if [ "$(HAVE_COORD_ALL)" != "yes" ]; then \
 		echo "  [waiting] bin/aegis-coordinator needs P3 (callbacks, api_status) & P6 (replication, repair)"; \
 	fi
@@ -118,7 +118,7 @@ asan: $(LIB_COMMON)
 	@if [ "$(HAVE_CLIENT_ALL)" = "yes" ]; then \
 		$(CC) $(CFLAGS) $(ASAN) $(CLIENT_ALL_SRCS) $(COMMON_SRCS) -o bin/aegis-client-asan $(LDFLAGS) $(SQLITE_LIBS); \
 	fi
-	$(CC) $(CFLAGS) $(ASAN) $(UI_SRCS) $(CLIENT_P4_SRCS) $(COMMON_SRCS) tests/unit/test_ui_http.c -o build/test_ui_http $(LDFLAGS) $(SQLITE_LIBS)
+	$(CC) $(CFLAGS) $(ASAN) $(UI_SRCS) $(CLIENT_P4_SRCS) src/client/offline_queue.c $(COMMON_SRCS) tests/unit/test_ui_http.c -o build/test_ui_http $(LDFLAGS) $(SQLITE_LIBS)
 
 check-headers:
 	printf '#include "aegis_common.h"\n' | $(CC) $(CFLAGS) -x c -fsyntax-only -
@@ -150,7 +150,8 @@ test-cache: $(LIB_COMMON)
 
 test-sync: $(LIB_COMMON)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(ASAN) src/client/offline_queue.c src/client/syncer.c $(CLIENT_P4_SRCS) $(COMMON_SRCS) tests/unit/test_sync.c -o build/test_sync $(LDFLAGS) $(SQLITE_LIBS)
+	$(CC) $(CFLAGS) $(ASAN) -Dmain=aegis_client_cli_main -c src/client/client_main.c -o build/client_main_test.o
+	$(CC) $(CFLAGS) $(ASAN) build/client_main_test.o src/client/offline_queue.c src/client/syncer.c $(CLIENT_P4_SRCS) $(UI_SRCS) $(COMMON_SRCS) tests/unit/test_sync.c -o build/test_sync $(LDFLAGS) $(SQLITE_LIBS)
 	./build/test_sync
 
 test-storage: $(LIB_COMMON)
@@ -160,7 +161,7 @@ test-storage: $(LIB_COMMON)
 
 test-ui: $(LIB_COMMON)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(ASAN) $(UI_SRCS) $(CLIENT_P4_SRCS) $(COMMON_SRCS) tests/unit/test_ui_http.c -o build/test_ui_http $(LDFLAGS) $(SQLITE_LIBS)
+	$(CC) $(CFLAGS) $(ASAN) $(UI_SRCS) $(CLIENT_P4_SRCS) src/client/offline_queue.c $(COMMON_SRCS) tests/unit/test_ui_http.c -o build/test_ui_http $(LDFLAGS) $(SQLITE_LIBS)
 	./build/test_ui_http
 
 test-unit: test-common test-coord test-ui
