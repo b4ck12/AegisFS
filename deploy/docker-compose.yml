@@ -23,6 +23,7 @@ services:
       AEGIS_CLIENT_TOKEN: "${AEGIS_CLIENT_TOKEN:-}"
       AEGIS_TLS_ENABLE: "${AEGIS_TLS_ENABLE:-0}"
       AEGIS_TLS_ENABLED: "${AEGIS_TLS_ENABLE:-0}"
+      AEGIS_HTTP_ALLOW_INSECURE_BIND: "${AEGIS_HTTP_ALLOW_INSECURE_BIND:-1}"
     ports:
       # Bind RPC on 127.0.0.1 by default; set AEGIS_RPC_BIND=0.0.0.0 for 2-laptop LAN runs.
       - "${AEGIS_RPC_BIND:-127.0.0.1}:9000:9000"
@@ -131,6 +132,7 @@ services:
     volumes:
       - client_a_data:/data
     networks:
+      - aegisfs_host_ui
       - aegisfs_net
     restart: unless-stopped
 
@@ -159,10 +161,17 @@ services:
     volumes:
       - client_b_data:/data
     networks:
+      - aegisfs_host_ui
       - aegisfs_net
     restart: unless-stopped
 
 networks:
+  # Dedicated host-UI bridge sorted before aegisfs_net so Docker pins
+  # 127.0.0.1:8081/8082 port forwarding here; Chrome & curl stay reachable
+  # even when a client is disconnected from aegisfs_net (real 300s offline).
+  aegisfs_host_ui:
+    name: aegisfs_host_ui
+    driver: bridge
   aegisfs_net:
     name: aegisfs_net
     driver: bridge
