@@ -52,6 +52,15 @@
     return n < 1e11 ? n * 1000 : n;
   }
 
+  function sortNewestFirst(list) {
+    return (Array.isArray(list) ? list : []).slice().sort((a, b) => {
+      const tb = normalizeEpochMs(b && (b.updated_at_ms || b.updated_at || b.created_at_ms));
+      const ta = normalizeEpochMs(a && (a.updated_at_ms || a.updated_at || a.created_at_ms));
+      if (tb !== ta) return tb - ta;
+      return String((a && a.name) || "").localeCompare(String((b && b.name) || ""));
+    });
+  }
+
   function formatBytes(bytes) {
     const n = Number(bytes);
     if (!Number.isFinite(n) || n < 0) return "—";
@@ -243,7 +252,7 @@
   }
 
   function renderLocalFiles(files) {
-    lastLocalFiles = Array.isArray(files) ? files : [];
+    lastLocalFiles = sortNewestFirst(files);
     const tbody = $("tbody-local-files");
 
     let validCount = 0;
@@ -412,7 +421,7 @@
   }
 
   function renderClusterFiles(files) {
-    lastClusterFiles = Array.isArray(files) ? files : [];
+    lastClusterFiles = sortNewestFirst(files);
     const tbody = $("tbody-cluster-files");
     const cacheByName = new Map(lastLocalFiles.map((f) => [f.name, f]));
 
