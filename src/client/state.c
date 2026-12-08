@@ -52,7 +52,7 @@ int state_connect_and_auth(client_ctx_t *ctx, int timeout_ms, aegis_conn_t *conn
 
     rc = net_conn_init(conn_out, fd, ctx->tls_ctx, false, timeout_ms);
     if (rc != AEGIS_OK) {
-        return rc;
+        goto cleanup;
     }
 
     memset(&hs, 0, sizeof(hs));
@@ -244,6 +244,21 @@ int state_poll_versions_once(client_ctx_t *ctx) {
             if (server_meta.version > entries[i].version ||
                 strcmp(server_meta.sha256, entries[i].sha256) != 0) {
                 (void)cache_invalidate_by_id(ctx, entries[i].file_id, server_meta.version);
+            } else if (entries[i].cache_state == CACHE_STATE_STALE_UNVERIFIED) {
+                static const char *REVAL_SQL =
+                    "UPDATE cached_files SET cache_state = 'VALID' "
+                    "WHERE file_id = ?1 AND cache_state = 'STALE_UNVERIFIED' "
+                    "AND version = ?2 AND sha256 = ?3;";
+                sqlite3_stmt *rstmt = NULL;
+                pthread_mutex_lock(&ctx->db_mutex);
+                if (sqlite3_prepare_v2(ctx->db, REVAL_SQL, -1, &rstmt, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(rstmt, 1, entries[i].file_id, -1, SQLITE_STATIC);
+                    sqlite3_bind_int64(rstmt, 2, entries[i].version);
+                    sqlite3_bind_text(rstmt, 3, entries[i].sha256, -1, SQLITE_STATIC);
+                    (void)sqlite3_step(rstmt);
+                    sqlite3_finalize(rstmt);
+                }
+                pthread_mutex_unlock(&ctx->db_mutex);
             }
         }
         free(payload);

@@ -266,9 +266,10 @@ int net_send_all(aegis_conn_t *c, const void *buf, size_t len) {
             n = SSL_write(c->ssl, p + sent, chunk);
             if (n <= 0) {
                 int err = SSL_get_error(c->ssl, (int)n);
-                if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) {
+                if (err == SSL_ERROR_SYSCALL && errno == EINTR) {
                     continue;
                 }
+                /* Blocking socket with SO_SNDTIMEO/SO_RCVTIMEO: WANT_WRITE/WANT_READ indicates timeout. */
                 return ERR_NET_TIMEOUT;
             }
         } else {
@@ -309,12 +310,13 @@ int net_recv_all(aegis_conn_t *c, void *buf, size_t len) {
             n = SSL_read(c->ssl, p + recvd, chunk);
             if (n <= 0) {
                 int err = SSL_get_error(c->ssl, (int)n);
-                if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                if (err == SSL_ERROR_SYSCALL && errno == EINTR) {
                     continue;
                 }
                 if (err == SSL_ERROR_ZERO_RETURN) {
                     return ERR_UNAVAILABLE_OFFLINE;
                 }
+                /* Blocking socket with SO_RCVTIMEO: WANT_READ/WANT_WRITE indicates timeout (EAGAIN). */
                 return ERR_NET_TIMEOUT;
             }
         } else {
