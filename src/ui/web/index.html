@@ -581,6 +581,60 @@
     </div>
   </div>
 
+  <!-- Conflict Resolution Modal -->
+  <div id="resolve-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="resolve-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="resolve-modal-title">Resolve Conflict</h2>
+          <p class="panel-sub" id="resolve-subtitle">Compare server version vs preserved conflict copy</p>
+        </div>
+        <button id="btn-close-resolve" type="button" class="icon-btn" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="resolve-context-bar" class="up-context up-context-warn">
+          <span class="status-dot dot-warn"></span>
+          <span id="resolve-context-text">Side-by-side comparison — choose which version becomes the authoritative next version.</span>
+        </div>
+
+        <div class="resolve-grid">
+          <div class="resolve-pane">
+            <div class="resolve-pane-head">
+              <span class="field-label" id="resolve-server-label">Server version</span>
+              <span class="ver-tag" id="resolve-server-meta">—</span>
+            </div>
+            <pre id="resolve-server-pre" class="resolve-pre"></pre>
+          </div>
+          <div class="resolve-pane">
+            <div class="resolve-pane-head">
+              <span class="field-label" id="resolve-mine-label">My conflict copy</span>
+              <span class="ver-tag" id="resolve-mine-meta">—</span>
+            </div>
+            <pre id="resolve-mine-pre" class="resolve-pre"></pre>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <div class="field-label-row">
+            <label for="resolve-merged-text" class="field-label">Merged / Next Version Content</label>
+            <span id="resolve-merged-size" class="mono muted-xs">0 B</span>
+          </div>
+          <textarea id="resolve-merged-text" class="input text-editor" rows="7" placeholder="Edit or merge text here before saving…"></textarea>
+        </div>
+
+        <div id="resolve-error" class="up-error hidden"></div>
+      </div>
+
+      <div class="modal-foot">
+        <button id="btn-cancel-resolve" type="button" class="btn">Cancel</button>
+        <button id="btn-resolve-keep-server" type="button" class="btn">Keep Server Version</button>
+        <button id="btn-resolve-keep-mine" type="button" class="btn">Keep My Version</button>
+        <button id="btn-resolve-save-merged" type="button" class="btn btn-primary">Save Merged</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="/app.js"></script>

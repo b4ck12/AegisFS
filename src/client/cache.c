@@ -657,7 +657,7 @@ static int find_latest_pending_local(client_ctx_t *ctx, const char *name,
     static const char *SQL =
         "SELECT pending_path, sha256 FROM pending_ops "
         "WHERE file_name = ?1 AND sync_state IN ('PENDING', 'IN_FLIGHT') "
-        "ORDER BY created_at DESC LIMIT 1;";
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1;";
 
     sqlite3_stmt *stmt = NULL;
     int rc = ERR_NOT_FOUND;
@@ -793,6 +793,19 @@ int cache_read_file(client_ctx_t *ctx, const char *name, const char *dest_path,
     online = state_is_online(ctx);
 
     if (online) {
+        if (!no_cache) {
+            char pending_path[AEGIS_CLIENT_MAX_PATH_BUF];
+            char pending_sha[AEGIS_SHA256_HEX];
+            if (find_latest_pending_local(ctx, name, pending_path, pending_sha) == AEGIS_OK &&
+                sha256_file(pending_path, actual_sha) == AEGIS_OK &&
+                strcmp(actual_sha, pending_sha) == 0 &&
+                copy_file_atomic(pending_path, ctx->tmp_dir, dest_path, NULL, actual_sha) == AEGIS_OK) {
+                if (used_cache_out != NULL) {
+                    *used_cache_out = true;
+                }
+                return AEGIS_OK;
+            }
+        }
         if (!no_cache && cache_get_entry(ctx, name, &entry) == AEGIS_OK &&
             entry.cache_state == CACHE_STATE_VALID && entry.local_path[0] != '\0') {
             if (sha256_file(entry.local_path, actual_sha) == AEGIS_OK &&

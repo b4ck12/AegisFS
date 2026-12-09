@@ -4,6 +4,7 @@
   const POLL_INTERVAL_MS = 2000;
   const FETCH_TIMEOUT_MS = 2500;
   const SPARK_MAX = 24;
+  const RESOLVED_KEY = "aegis_resolved_conflicts";
 
   const TAB_TITLES = {
     files: "Files & Cache",
@@ -18,6 +19,7 @@
   let bearerToken = sessionStorage.getItem("aegis_token") || "";
 
   let lastLocalStatus = null;
+  let lastRawLocalFiles = [];
   let lastLocalFiles = [];
   let lastLocalQueue = [];
   let lastClusterStatus = null;
@@ -34,8 +36,28 @@
   let eventFilter = "ALL";
   let focusedNodeId = "";
   let toastTimer = null;
+  let resolveState = null;
 
   const $ = (id) => document.getElementById(id);
+
+  function loadResolvedConflicts() {
+    try {
+      const raw = localStorage.getItem(RESOLVED_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(arr) ? arr : []);
+    } catch (_) {
+      return new Set();
+    }
+  }
+
+  function markConflictResolved(opId) {
+    if (!opId) return;
+    const set = loadResolvedConflicts();
+    set.add(opId);
+    try {
+      localStorage.setItem(RESOLVED_KEY, JSON.stringify(Array.from(set).slice(-200)));
+    } catch (_) {}
+  }
 
   function escapeHtml(str) {
     return String(str == null ? "" : str)
@@ -133,7 +155,8 @@
     ) {
       cls = "status-ok";
     } else if (
-      v === "PENDING" || v === "STALE_UNVERIFIED" || v === "DEGRADED" || v === "OUTDATED"
+      v === "PENDING" || v === "PENDING_LOCAL" || v === "PENDING_SYNC" ||
+      v === "STALE_UNVERIFIED" || v === "DEGRADED" || v === "OUTDATED"
     ) {
       cls = "status-warn";
     } else if (
@@ -142,16 +165,18 @@
     ) {
       cls = "status-err";
     } else if (
-      v === "IN_FLIGHT" || v === "FILE_UPDATED" || v === "INVALIDATED" ||
+      v === "IN_FLIGHT" || v === "SYNCING" || v === "FILE_UPDATED" || v === "INVALIDATED" ||
       v === "FILE_COMMIT" || v === "CALLBACK_BREAK"
     ) {
       cls = "status-info";
     }
     const label = customLabel || (v === "STALE_UNVERIFIED" ? "STALE_UNVERIFIED" : v);
-    const titleAttr =
-      v === "STALE_UNVERIFIED"
-        ? ' title="Cached locally while offline — may be outdated relative to server"'
-        : "";
+    let titleAttr = "";
+    if (v === "STALE_UNVERIFIED") {
+      titleAttr = ' title="Cached locally while offline — may be outdated relative to server"';
+    } else if (v === "PENDING_LOCAL" || v === "PENDING_SYNC") {
+      titleAttr = ' title="Saved locally in pending/ — auto-syncs to Coordinator on reconnect"';
+    }
     return (
       '<span class="status-tag ' + cls + '"' + titleAttr + ">" +
       '<span class="status-dot"></span>' +
@@ -251,8 +276,74 @@
     return /\.(txt|md|json|csv|log|yml|yaml|conf|cfg|sh|c|h|py|js|css|html)$/i.test(String(name || ""));
   }
 
+  function latestPendingByName() {
+    const map = new Map();
+    for (const op of lastLocalQueue) {
+      if (!op || (op.sync_state !== "PENDING" && op.sync_state !== "IN_FLIGHT")) continue;
+      if (!map.has(op.file_name)) {
+        map.set(op.file_name, op);
+      }
+    }
+    return map;
+  }
+
+  function buildLocalRows(files) {
+    const cachedList = Array.isArray(files) ? files : [];
+    const pendingMap = latestPendingByName();
+    const seen = new Set();
+    const merged = [];
+
+    for (const f of cachedList) {
+      if (!f || !f.name) continue;
+      seen.add(f.name);
+      const pend = pendingMap.get(f.name);
+      if (pend) {
+        merged.push({
+          name: f.name,
+          version: f.version,
+          size_bytes: pend.size_bytes,
+          cache_state: pend.sync_state === "IN_FLIGHT" ? "SYNCING" : "PENDING_SYNC",
+          raw_cache_state: f.cache_state,
+          sha256: pend.sha256,
+          updated_at_ms: Math.max(normalizeEpochMs(f.updated_at_ms), normalizeEpochMs(pend.created_at_ms)),
+          is_pending_only: false,
+          has_pending: true,
+          pending_op: pend
+        });
+      } else {
+        merged.push({
+          ...f,
+          raw_cache_state: f.cache_state,
+          is_pending_only: false,
+          has_pending: false,
+          pending_op: null
+        });
+      }
+    }
+
+    for (const [name, pend] of pendingMap.entries()) {
+      if (seen.has(name)) continue;
+      merged.push({
+        name,
+        version: Math.max(0, Number(pend.base_version || 0)),
+        size_bytes: pend.size_bytes,
+        cache_state: pend.sync_state === "IN_FLIGHT" ? "SYNCING" : "PENDING_LOCAL",
+        raw_cache_state: pend.sync_state,
+        sha256: pend.sha256,
+        updated_at_ms: normalizeEpochMs(pend.created_at_ms),
+        is_pending_only: true,
+        has_pending: true,
+        pending_op: pend
+      });
+    }
+
+    return sortNewestFirst(merged);
+  }
+
   function renderLocalFiles(files) {
-    lastLocalFiles = sortNewestFirst(files);
+    const rawFiles = Array.isArray(files) ? files : [];
+    lastRawLocalFiles = rawFiles;
+    lastLocalFiles = buildLocalRows(rawFiles);
     const tbody = $("tbody-local-files");
 
     let validCount = 0;
@@ -289,19 +380,23 @@
 
     tbody.innerHTML = filtered
       .map((f) => {
+        const verLabel = f.is_pending_only && Number(f.version) === 0
+          ? "pending"
+          : (f.has_pending ? "v" + f.version + " + edit" : "v" + f.version);
         const editBtn = isTextEditable(f.name, f.size_bytes)
           ? '<button type="button" class="btn-tbl" data-edit="' + escapeHtml(f.name) + '" title="Edit &amp; re-upload (works offline too)">Edit</button>'
           : "";
         return (
           "<tr>" +
           "<td>" + fileCellHtml(f.name) + "</td>" +
-          '<td><span class="ver-tag">v' + escapeHtml(f.version) + "</span></td>" +
+          '<td><span class="ver-tag">' + escapeHtml(verLabel) + "</span></td>" +
           '<td class="num-col mono">' + escapeHtml(formatBytes(f.size_bytes)) + "</td>" +
           "<td>" + statusTagHtml(f.cache_state) + "</td>" +
           "<td>" + shortHash(f.sha256) + "</td>" +
           '<td class="num-col mono muted-xs">' + escapeHtml(formatTime(f.updated_at_ms)) + "</td>" +
           '<td class="num-col"><div class="row-actions">' +
-          '<button type="button" class="btn-tbl" data-download="' + escapeHtml(f.name) + '" data-nocache="0" title="Download (uses Venus cache if VALID)">Download</button>' +
+          '<button type="button" class="btn-tbl" data-open="' + escapeHtml(f.name) + '" title="Preview / Open in browser (works offline)">Open</button>' +
+          '<button type="button" class="btn-tbl" data-download="' + escapeHtml(f.name) + '" data-nocache="0" title="Download (reads pending edit or Venus cache)">Download</button>' +
           editBtn +
           "</div></td>" +
           "</tr>"
@@ -318,11 +413,12 @@
     let syncedCnt = 0;
     let conflictCnt = 0;
     const conflicts = [];
+    const resolvedSet = loadResolvedConflicts();
 
     for (const op of lastLocalQueue) {
       if (op.sync_state === "PENDING" || op.sync_state === "IN_FLIGHT") pendingCnt++;
       else if (op.sync_state === "SYNCED") syncedCnt++;
-      else if (op.sync_state === "CONFLICT") {
+      else if (op.sync_state === "CONFLICT" && !resolvedSet.has(op.operation_id)) {
         conflictCnt++;
         conflicts.push(op);
       }
@@ -355,6 +451,9 @@
       $("conflict-list").innerHTML = conflicts
         .map((c) => {
           const note = c.conflict_note || "conflict copy saved";
+          const resolveBtn = c.conflict_note
+            ? '<button type="button" class="btn btn-xs" data-resolve="' + escapeHtml(c.operation_id) + '">Resolve\u2026</button>'
+            : "";
           return (
             '<div class="conflict-item">' +
             '<div class="conflict-item-main">' +
@@ -364,6 +463,8 @@
             '<code>' + escapeHtml(note) + "</code>" +
             "</div>" +
             '<div class="row-actions">' +
+            resolveBtn +
+            '<button type="button" class="btn btn-xs" data-open="' + escapeHtml(note) + '">Open</button>' +
             '<button type="button" class="btn btn-xs" data-download="' +
             escapeHtml(note) +
             '" data-nocache="0">Download copy</button>' +
@@ -401,8 +502,14 @@
     tbody.innerHTML = filtered
       .map((op) => {
         const shortOp = op.operation_id ? String(op.operation_id).slice(0, 8) + "…" : "—";
+        const isResolved = op.sync_state === "CONFLICT" && resolvedSet.has(op.operation_id);
         const note = op.conflict_note
-          ? '<span class="mono" style="font-size:12px">' + escapeHtml(op.conflict_note) + "</span>"
+          ? '<div class="row-actions"><span class="mono" style="font-size:12px">' + escapeHtml(op.conflict_note) + "</span>" +
+            (op.sync_state === "CONFLICT"
+              ? '<button type="button" class="btn-tbl" data-resolve="' + escapeHtml(op.operation_id) + '">' +
+                (isResolved ? "View / Resolve" : "Resolve\u2026") + "</button>"
+              : "") +
+            "</div>"
           : '<span class="muted-xs">—</span>';
         return (
           "<tr>" +
@@ -881,8 +988,8 @@
   }
 
   function rerenderFilteredViews() {
-    renderLocalFiles(lastLocalFiles);
     renderLocalQueue(lastLocalQueue);
+    renderLocalFiles(lastRawLocalFiles);
     if (clusterReachable) {
       renderClusterFiles(lastClusterFiles);
       renderTopologySvg();
@@ -900,8 +1007,8 @@
         fetchJson("/local/queue", false)
       ]);
       renderLocalStatus(status);
-      renderLocalFiles(files);
       renderLocalQueue(queue);
+      renderLocalFiles(files);
     } catch (err) {
       const badge = $("hdr-state-badge");
       badge.className = "status-tag status-err";
@@ -1017,9 +1124,16 @@
       hint.textContent = "NEW FILE";
       return;
     }
+    const pend = latestPendingByName().get(name);
     const cached = lastLocalFiles.find((f) => f.name === name);
     const remote = lastClusterFiles.find((f) => f.name === name);
-    if (cached) {
+    if (pend) {
+      if (cached && !cached.is_pending_only) {
+        hint.textContent = "PENDING EDIT \u00b7 base v" + cached.version + " (queues follow-up)";
+      } else {
+        hint.textContent = "PENDING NEW FILE (queues follow-up edit)";
+      }
+    } else if (cached) {
       hint.textContent = "UPDATE \u00b7 base v" + cached.version;
     } else if (remote) {
       hint.textContent = "EXISTS ON SERVER v" + remote.version + " (not cached)";
@@ -1226,6 +1340,193 @@
     }
   }
 
+  function guessMime(name) {
+    const lower = String(name || "").toLowerCase();
+    if (/\.(txt|md|log|csv|conf|cfg|sh|c|h|py|js|css|yml|yaml|html)$/.test(lower)) return "text/plain;charset=utf-8";
+    if (/\.json$/.test(lower)) return "application/json;charset=utf-8";
+    if (/\.pdf$/.test(lower)) return "application/pdf";
+    if (/\.png$/.test(lower)) return "image/png";
+    if (/\.(jpg|jpeg)$/.test(lower)) return "image/jpeg";
+    if (/\.gif$/.test(lower)) return "image/gif";
+    if (/\.webp$/.test(lower)) return "image/webp";
+    if (/\.svg$/.test(lower)) return "image/svg+xml";
+    return "application/octet-stream";
+  }
+
+  async function openFile(name) {
+    showToast("Opening " + name + "\u2026");
+    try {
+      const res = await fetch("/local/download?name=" + encodeURIComponent(name), {
+        method: "GET",
+        cache: "no-store"
+      });
+      if (!res.ok) {
+        let msg = "HTTP " + res.status;
+        try {
+          const j = await res.json();
+          if (j && j.error) msg = j.error;
+        } catch (_) {}
+        showToast("Cannot open " + name + ": " + msg);
+        return;
+      }
+      const raw = await res.blob();
+      const typed = new Blob([raw], { type: guessMime(name) });
+      const objUrl = URL.createObjectURL(typed);
+      const win = window.open(objUrl, "_blank", "noopener");
+      if (!win) {
+        const a = document.createElement("a");
+        a.href = objUrl;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        showToast("Popup blocked — downloaded " + name + " instead");
+      } else {
+        showToast("Opened " + name + " (" + formatBytes(raw.size) + ")");
+      }
+      setTimeout(() => URL.revokeObjectURL(objUrl), 60000);
+    } catch (err) {
+      showToast("Open error: " + (err && err.message ? err.message : "network error"));
+    }
+  }
+
+  async function postUpload(name, blob) {
+    const res = await fetch("/local/upload?name=" + encodeURIComponent(name), {
+      method: "POST",
+      headers: {
+        "X-Aegis-UI": "1",
+        "Content-Type": "application/octet-stream"
+      },
+      body: blob
+    });
+    let body = null;
+    try {
+      body = await res.json();
+    } catch (_) {}
+    if (!res.ok || (body && body.ok === false)) {
+      throw new Error((body && body.error) || ("HTTP " + res.status));
+    }
+    return body || { ok: true };
+  }
+
+  function showResolveError(msg) {
+    const el = $("resolve-error");
+    if (!msg) {
+      el.textContent = "";
+      el.classList.add("hidden");
+    } else {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+  }
+
+  function setResolveButtonsDisabled(disabled) {
+    $("btn-resolve-keep-server").disabled = disabled;
+    $("btn-resolve-keep-mine").disabled = disabled;
+    $("btn-resolve-save-merged").disabled = disabled;
+  }
+
+  function closeResolveModal() {
+    $("resolve-modal").classList.add("hidden");
+    showResolveError("");
+    resolveState = null;
+  }
+
+  async function openResolveModal(opId) {
+    const op = lastLocalQueue.find((q) => q.operation_id === opId);
+    if (!op || !op.file_name || !op.conflict_note) {
+      showToast("Conflict details not found");
+      return;
+    }
+
+    const targetName = op.file_name;
+    const copyName = op.conflict_note;
+    resolveState = {
+      opId,
+      targetName,
+      copyName,
+      mineBlob: null,
+      mineText: "",
+      serverBlob: null,
+      serverText: "",
+      busy: false
+    };
+
+    $("resolve-subtitle").textContent = targetName + " vs " + copyName;
+    $("resolve-server-label").textContent = "Server: " + targetName;
+    $("resolve-mine-label").textContent = "My copy: " + copyName;
+    $("resolve-server-meta").textContent = "loading…";
+    $("resolve-mine-meta").textContent = "loading…";
+    $("resolve-server-pre").textContent = "Loading server version…";
+    $("resolve-mine-pre").textContent = "Loading conflict copy…";
+    $("resolve-merged-text").value = "";
+    $("resolve-merged-size").textContent = "0 B";
+    showResolveError("");
+    setResolveButtonsDisabled(true);
+    $("resolve-modal").classList.remove("hidden");
+
+    const fetchCopy = async (fname, noCache) => {
+      const url = "/local/download?name=" + encodeURIComponent(fname) + (noCache ? "&nocache=1" : "");
+      const r = await fetch(url, { method: "GET", cache: "no-store" });
+      if (!r.ok) {
+        let msg = "HTTP " + r.status;
+        try {
+          const j = await r.json();
+          if (j && j.error) msg = j.error;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      return await r.blob();
+    };
+
+    const [srvRes, mineRes] = await Promise.allSettled([
+      fetchCopy(targetName, true).catch(() => fetchCopy(targetName, false)),
+      fetchCopy(copyName, false)
+    ]);
+
+    if (!resolveState || resolveState.opId !== opId) return;
+
+    if (srvRes.status === "fulfilled") {
+      const b = srvRes.value;
+      resolveState.serverBlob = b;
+      $("resolve-server-meta").textContent = formatBytes(b.size);
+      if (isTextEditable(targetName, b.size)) {
+        const txt = await b.text();
+        resolveState.serverText = txt;
+        $("resolve-server-pre").textContent = txt;
+      } else {
+        $("resolve-server-pre").textContent =
+          "[Binary or >256 KiB file (" + formatBytes(b.size) + ") — preview unavailable; you can still Keep Server Version]";
+      }
+    } else {
+      $("resolve-server-meta").textContent = "unavailable";
+      $("resolve-server-pre").textContent = "Could not load server copy (" + (srvRes.reason && srvRes.reason.message ? srvRes.reason.message : "error") + ")";
+    }
+
+    if (mineRes.status === "fulfilled") {
+      const b = mineRes.value;
+      resolveState.mineBlob = b;
+      $("resolve-mine-meta").textContent = formatBytes(b.size);
+      if (isTextEditable(copyName, b.size)) {
+        const txt = await b.text();
+        resolveState.mineText = txt;
+        $("resolve-mine-pre").textContent = txt;
+      } else {
+        $("resolve-mine-pre").textContent =
+          "[Binary or >256 KiB file (" + formatBytes(b.size) + ") — preview unavailable; you can still Keep My Version]";
+      }
+    } else {
+      $("resolve-mine-meta").textContent = "unavailable";
+      $("resolve-mine-pre").textContent = "Could not load conflict copy (" + (mineRes.reason && mineRes.reason.message ? mineRes.reason.message : "error") + ")";
+    }
+
+    const initialMerge = resolveState.mineText || resolveState.serverText || "";
+    $("resolve-merged-text").value = initialMerge;
+    $("resolve-merged-size").textContent = formatBytes(new Blob([initialMerge]).size);
+    setResolveButtonsDisabled(false);
+    $("btn-resolve-keep-mine").disabled = !resolveState.mineBlob;
+  }
+
   async function openEditTextFile(name) {
     showToast("Opening " + name + "\u2026");
     try {
@@ -1263,6 +1564,62 @@
 
     $("upload-modal").addEventListener("click", (ev) => {
       if (ev.target === $("upload-modal")) closeUploadModal();
+    });
+
+    /* Conflict resolve modal wiring */
+    $("btn-close-resolve").addEventListener("click", closeResolveModal);
+    $("btn-cancel-resolve").addEventListener("click", closeResolveModal);
+    $("resolve-modal").addEventListener("click", (ev) => {
+      if (ev.target === $("resolve-modal")) closeResolveModal();
+    });
+    $("resolve-merged-text").addEventListener("input", () => {
+      $("resolve-merged-size").textContent = formatBytes(new Blob([$("resolve-merged-text").value]).size);
+      showResolveError("");
+    });
+    $("btn-resolve-keep-server").addEventListener("click", () => {
+      if (!resolveState || resolveState.busy) return;
+      const target = resolveState.targetName;
+      markConflictResolved(resolveState.opId);
+      closeResolveModal();
+      showToast("Kept authoritative server version of " + target);
+      renderLocalQueue(lastLocalQueue);
+    });
+    $("btn-resolve-keep-mine").addEventListener("click", async () => {
+      if (!resolveState || resolveState.busy || !resolveState.mineBlob) return;
+      resolveState.busy = true;
+      setResolveButtonsDisabled(true);
+      showResolveError("");
+      try {
+        await postUpload(resolveState.targetName, resolveState.mineBlob);
+        const target = resolveState.targetName;
+        markConflictResolved(resolveState.opId);
+        closeResolveModal();
+        showToast("Promoted your conflict copy to " + target);
+        refreshAll();
+      } catch (err) {
+        if (resolveState) resolveState.busy = false;
+        setResolveButtonsDisabled(false);
+        showResolveError(err && err.message ? err.message : "Failed to upload conflict copy");
+      }
+    });
+    $("btn-resolve-save-merged").addEventListener("click", async () => {
+      if (!resolveState || resolveState.busy) return;
+      resolveState.busy = true;
+      setResolveButtonsDisabled(true);
+      showResolveError("");
+      try {
+        const blob = new Blob([$("resolve-merged-text").value], { type: "text/plain;charset=utf-8" });
+        await postUpload(resolveState.targetName, blob);
+        const target = resolveState.targetName;
+        markConflictResolved(resolveState.opId);
+        closeResolveModal();
+        showToast("Saved merged version of " + target);
+        refreshAll();
+      } catch (err) {
+        if (resolveState) resolveState.busy = false;
+        setResolveButtonsDisabled(false);
+        showResolveError(err && err.message ? err.message : "Failed to save merged content");
+      }
     });
 
     $("upload-mode-switch").addEventListener("click", (ev) => {
@@ -1385,8 +1742,22 @@
       }
     });
 
-    /* Delegated click handlers: download, edit, copy & storage node focus */
+    /* Delegated click handlers: open, resolve, download, edit, copy & storage node focus */
     document.addEventListener("click", (ev) => {
+      const openFileBtn = ev.target.closest("[data-open]");
+      if (openFileBtn) {
+        const fname = openFileBtn.getAttribute("data-open");
+        if (fname) openFile(fname);
+        return;
+      }
+
+      const resolveBtn = ev.target.closest("[data-resolve]");
+      if (resolveBtn) {
+        const opId = resolveBtn.getAttribute("data-resolve");
+        if (opId) openResolveModal(opId);
+        return;
+      }
+
       const dlBtn = ev.target.closest("[data-download]");
       if (dlBtn) {
         const fname = dlBtn.getAttribute("data-download");
@@ -1430,6 +1801,7 @@
       if (ev.key === "Escape") {
         closePopover();
         closeUploadModal();
+        closeResolveModal();
         if (typing && ev.target === searchInput) {
           searchInput.value = "";
           searchQuery = "";
@@ -1438,7 +1810,8 @@
         }
         return;
       }
-      if (typing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const modalOpen = !$("upload-modal").classList.contains("hidden") || !$("resolve-modal").classList.contains("hidden");
+      if (typing || modalOpen || ev.metaKey || ev.ctrlKey || ev.altKey) return;
 
       if (ev.key === "1") switchTab("files");
       else if (ev.key === "2") switchTab("sync");

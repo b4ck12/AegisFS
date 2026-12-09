@@ -774,6 +774,59 @@ static int syncer_refresh_cache(client_ctx_t *ctx, const char *name)
     return rc == AEGIS_OK && stale ? ERR_UNAVAILABLE_OFFLINE : rc;
 }
 
+/* Rebase any queued follow-up offline edits on old_name@old_base_version so
+ * chained offline edits (or edits following a conflict sibling creation) do not
+ * re-trigger spurious self-conflicts on the next sync pass.
+ */
+static int syncer_rebase_followups(sqlite3 *db, const char *old_name, int64_t old_base_version,
+                                   const char *new_name, int64_t new_version) {
+    static const char *SQL =
+        "UPDATE pending_ops "
+        "SET file_name = ?3, base_version = ?4, op_type = 'UPDATE' "
+        "WHERE file_name = ?1 AND base_version = ?2 AND sync_state = 'PENDING';";
+    sqlite3_stmt *stmt = NULL;
+    int rc;
+
+    if (db == NULL || old_name == NULL || new_name == NULL ||
+        old_name[0] == '\0' || new_name[0] == '\0' ||
+        old_base_version < 0 || new_version <= 0) {
+        return ERR_INVALID_ARG;
+    }
+
+    rc = sqlite3_prepare_v2(db, SQL, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        AEGIS_LOG_ERR("Failed to prepare rebase statement: %s", sqlite3_errmsg(db));
+        return ERR_DB_IO;
+    }
+
+    if (sqlite3_bind_text(stmt, 1, old_name, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_int64(stmt, 2, old_base_version) != SQLITE_OK ||
+        sqlite3_bind_text(stmt, 3, new_name, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_int64(stmt, 4, new_version) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return ERR_DB_IO;
+    }
+
+    rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        AEGIS_LOG_ERR("Failed to rebase follow-up pending ops: %s", sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        return ERR_DB_IO;
+    }
+
+    int changed = sqlite3_changes(db);
+    if (sqlite3_finalize(stmt) != SQLITE_OK) {
+        return ERR_DB_IO;
+    }
+
+    if (changed > 0) {
+        AEGIS_LOG_INFO("Rebased %d queued follow-up op(s): %s@v%lld -> %s@v%lld",
+                       changed, old_name, (long long)old_base_version,
+                       new_name, (long long)new_version);
+    }
+    return AEGIS_OK;
+}
+
 int syncer_run_once(client_ctx_t *ctx)
 {
     rpc_upload_start_t upload = {0};
@@ -881,6 +934,10 @@ int syncer_run_once(client_ctx_t *ctx)
     rc = syncer_finish_operation(ctx->db, upload.operation_id,
                                  conflict ? OP_STATUS_CONFLICT : response.status,
                                  conflict ? meta->name : NULL);
+    if (rc == AEGIS_OK) {
+        rc = syncer_rebase_followups(ctx->db, upload.name, upload.base_version,
+                                     meta->name, meta->version);
+    }
     if (pthread_mutex_unlock(&ctx->db_mutex) != 0 || rc == ERR_NOT_FOUND) {
         rc = ERR_DB_IO;
     }

@@ -1391,6 +1391,47 @@ tbody tr:hover {
   flex-direction: column;
 }
 
+.modal-card-wide {
+  max-width: 820px;
+}
+
+.resolve-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.resolve-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.resolve-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.resolve-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--code-bd);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  min-height: 120px;
+  max-height: 210px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .modal-head {
   padding: 15px 18px 13px;
   border-bottom: 1px solid var(--border);
@@ -1605,5 +1646,11 @@ tbody tr:hover {
   }
   .search-box {
     width: 170px;
+  }
+}
+
+@media (max-width: 760px) {
+  .resolve-grid {
+    grid-template-columns: 1fr;
   }
 }
