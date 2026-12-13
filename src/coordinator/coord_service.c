@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -325,6 +326,23 @@ static int handle_watch_events(coord_ctx_t *ctx, aegis_conn_t *conn,
 
     cb_register_subscriber(ctx->cb_hub, sub_id, conn);
 
+    {
+        int keepalive = 1;
+        (void)setsockopt(conn->fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, (socklen_t)sizeof(keepalive));
+#ifdef TCP_KEEPIDLE
+        int idle = 15;
+        (void)setsockopt(conn->fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, (socklen_t)sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+        int intvl = 5;
+        (void)setsockopt(conn->fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, (socklen_t)sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+        int cnt = 3;
+        (void)setsockopt(conn->fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, (socklen_t)sizeof(cnt));
+#endif
+    }
+
     /* Hold the connection open for server-pushed OP_EVENT_PUSH frames until either the
        client disconnects or Coordinator shuts down. */
     while (ctx->running) {
@@ -346,10 +364,12 @@ static int handle_watch_events(coord_ctx_t *ctx, aegis_conn_t *conn,
         if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
             break;
         }
-        if ((pfd.revents & POLLIN) != 0 && !conn->use_tls) {
+        if ((pfd.revents & POLLIN) != 0) {
             char peek = 0;
             ssize_t n = recv(conn->fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
-            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            if (n == 0 ||
+                (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+                (conn->use_tls && n > 0)) {
                 break;
             }
         }

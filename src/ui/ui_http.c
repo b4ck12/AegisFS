@@ -541,7 +541,7 @@ static void handle_local_queue(client_ctx_t *ctx, aegis_conn_t *conn) {
         "SELECT operation_id, op_type, file_name, base_version, pending_path, "
         "       sha256, size_bytes, sync_state, conflict_note, created_at "
         "FROM pending_ops "
-        "ORDER BY created_at DESC;";
+        "ORDER BY created_at DESC, rowid DESC;";
     sqlite3_stmt *stmt = NULL;
     json_buf_t jb;
     size_t row_idx = 0u;
