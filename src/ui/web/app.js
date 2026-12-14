@@ -592,6 +592,7 @@
           "<td>" + localStatus + "</td>" +
           "<td>" + shortHash(f.sha256) + "</td>" +
           '<td class="num-col"><div class="row-actions">' +
+          '<button type="button" class="btn-tbl" data-open="' + escapeHtml(f.name) + '" title="Open / Preview in browser (PDF, TXT, images)">Open</button>' +
           '<button type="button" class="btn-tbl" data-download="' + escapeHtml(f.name) + '" data-nocache="0" title="Smart download (Venus cache or Storage)">Download</button>' +
           '<button type="button" class="btn-tbl" data-download="' + escapeHtml(f.name) + '" data-nocache="1"' +
           (isOnline ? "" : " disabled") +
@@ -1372,8 +1373,11 @@
       const raw = await res.blob();
       const typed = new Blob([raw], { type: guessMime(name) });
       const objUrl = URL.createObjectURL(typed);
-      const win = window.open(objUrl, "_blank", "noopener");
-      if (!win) {
+      const win = window.open(objUrl, "_blank");
+      if (win) {
+        try { win.opener = null; } catch (_) {}
+        showToast("Opened " + name + " (" + formatBytes(raw.size) + ")");
+      } else {
         const a = document.createElement("a");
         a.href = objUrl;
         a.download = name;
@@ -1381,10 +1385,9 @@
         a.click();
         a.remove();
         showToast("Popup blocked — downloaded " + name + " instead");
-      } else {
-        showToast("Opened " + name + " (" + formatBytes(raw.size) + ")");
       }
-      setTimeout(() => URL.revokeObjectURL(objUrl), 60000);
+      refreshAll();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 120000);
     } catch (err) {
       showToast("Open error: " + (err && err.message ? err.message : "network error"));
     }
