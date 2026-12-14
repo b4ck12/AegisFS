@@ -49,6 +49,9 @@ static int handle_auth_handshake(coord_ctx_t *ctx, aegis_conn_t *conn,
         snprintf(conn->peer_id, sizeof(conn->peer_id), "%s", hs.client_id);
     }
     *authed_io = true;
+    AEGIS_LOG_INFO("RPC RX [peer=%s req=%llu] OP_AUTH_HANDSHAKE -> AEGIS_OK",
+                   conn->peer_id[0] != '\0' ? conn->peer_id : "anonymous",
+                   (unsigned long long)hdr->request_id);
 
     return net_send_frame(conn, (uint8_t)OP_AUTH_HANDSHAKE, hdr->request_id,
                           AEGIS_OK, NULL, 0u);
@@ -150,6 +153,10 @@ static int handle_upload_start(coord_ctx_t *ctx, aegis_conn_t *conn,
     if (req.client_id[0] == '\0' && conn->peer_id[0] != '\0') {
         snprintf(req.client_id, sizeof(req.client_id), "%s", conn->peer_id);
     }
+    AEGIS_LOG_INFO("RPC RX [peer=%s req=%llu] OP_UPLOAD_START file='%s' base_ver=%lld size=%lld",
+                   req.client_id[0] != '\0' ? req.client_id : "unknown",
+                   (unsigned long long)hdr->request_id,
+                   req.name, (long long)req.base_version, (long long)req.total_size);
 
     if (req.total_size < 0 || (uint64_t)req.total_size > (uint64_t)AEGIS_MAX_FILE_SIZE) {
         (void)net_send_frame(conn, (uint8_t)OP_UPLOAD_RESULT, hdr->request_id,
@@ -190,6 +197,10 @@ static int handle_upload_start(coord_ctx_t *ctx, aegis_conn_t *conn,
     }
 
     if (is_dedup) {
+        AEGIS_LOG_INFO("RPC TX [peer=%s req=%llu] OP_UPLOAD_RESULT status=DEDUP file='%s' v%lld",
+                       req.client_id[0] != '\0' ? req.client_id : "unknown",
+                       (unsigned long long)hdr->request_id,
+                       res.committed_file.name, (long long)res.committed_file.version);
         coord_upload_result_to_wire(&res, &wire_res);
         rc = net_send_frame(conn, (uint8_t)OP_UPLOAD_RESULT, hdr->request_id,
                             AEGIS_OK, &wire_res, (uint32_t)sizeof(wire_res));
@@ -242,6 +253,18 @@ static int handle_upload_start(coord_ctx_t *ctx, aegis_conn_t *conn,
         }
     }
 
+    {
+        const char *st_str = (res.status == (uint8_t)OP_STATUS_CONFLICT) ? "CONFLICT" :
+                             (res.status == (uint8_t)OP_STATUS_DEDUP)    ? "DEDUP" : "COMMITTED";
+        const aegis_file_meta_t *outm = (res.status == (uint8_t)OP_STATUS_CONFLICT)
+                                            ? &res.conflict_file
+                                            : &res.committed_file;
+        AEGIS_LOG_INFO("RPC TX [peer=%s req=%llu] OP_UPLOAD_RESULT status=%s file='%s' v%lld",
+                       req.client_id[0] != '\0' ? req.client_id : "unknown",
+                       (unsigned long long)hdr->request_id,
+                       st_str, outm->name, (long long)outm->version);
+    }
+
     coord_upload_result_to_wire(&res, &wire_res);
     rc = net_send_frame(conn, (uint8_t)OP_UPLOAD_RESULT, hdr->request_id,
                         AEGIS_OK, &wire_res, (uint32_t)sizeof(wire_res));
@@ -269,6 +292,9 @@ static int handle_download_file(coord_ctx_t *ctx, aegis_conn_t *conn,
     memset(&req, 0, sizeof(req));
     memcpy(&req, payload, sizeof(req));
     req.name[sizeof(req.name) - 1] = '\0';
+    AEGIS_LOG_INFO("RPC RX [peer=%s req=%llu] OP_DOWNLOAD_FILE name='%s'",
+                   conn->peer_id[0] != '\0' ? conn->peer_id : "anonymous",
+                   (unsigned long long)hdr->request_id, req.name);
 
     rc = coord_db_get_file(ctx, req.name, &meta);
     if (rc != AEGIS_OK) {
@@ -280,6 +306,10 @@ static int handle_download_file(coord_ctx_t *ctx, aegis_conn_t *conn,
                               ERR_NO_HEALTHY_STORAGE, NULL, 0u);
     }
 
+    AEGIS_LOG_INFO("RPC TX [peer=%s req=%llu] OP_DOWNLOAD_META file='%s' v%lld replicas=%u",
+                   conn->peer_id[0] != '\0' ? conn->peer_id : "anonymous",
+                   (unsigned long long)hdr->request_id,
+                   meta.name, (long long)meta.version, (unsigned)meta.replica_count);
     coord_meta_to_wire(&meta, &wire_meta);
     rc = net_send_frame(conn, (uint8_t)OP_DOWNLOAD_META, hdr->request_id,
                         AEGIS_OK, &wire_meta, (uint32_t)sizeof(wire_meta));
@@ -325,6 +355,8 @@ static int handle_watch_events(coord_ctx_t *ctx, aegis_conn_t *conn,
     }
 
     cb_register_subscriber(ctx->cb_hub, sub_id, conn);
+    AEGIS_LOG_INFO("RPC RX [peer=%s req=%llu] OP_WATCH_EVENTS subscribed",
+                   sub_id, (unsigned long long)hdr->request_id);
 
     {
         int keepalive = 1;
@@ -376,6 +408,7 @@ static int handle_watch_events(coord_ctx_t *ctx, aegis_conn_t *conn,
     }
 
     cb_unregister_subscriber(ctx->cb_hub, sub_id);
+    AEGIS_LOG_INFO("RPC [peer=%s] OP_WATCH_EVENTS closed", sub_id);
     return ERR_UNAVAILABLE_OFFLINE;
 }
 

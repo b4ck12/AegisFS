@@ -889,6 +889,9 @@ int syncer_run_once(client_ctx_t *ctx)
         goto cleanup;
     }
     uint64_t request_id = state_next_req_id(ctx);
+    AEGIS_LOG_INFO("RPC TX [client=%s req=%llu] OP_UPLOAD_START file='%s' base_ver=%lld bytes=%lld",
+                   ctx->client_id, (unsigned long long)request_id,
+                   upload.name, (long long)upload.base_version, (long long)upload.total_size);
     rc = syncer_send_upload(&conn, &upload, path, request_id);
     if (rc == AEGIS_OK) {
         rc = syncer_recv_upload_result(&conn, request_id, &response);
@@ -911,6 +914,11 @@ int syncer_run_once(client_ctx_t *ctx)
         (response.status == OP_STATUS_DEDUP && response.conflict_file.file_id[0] != '\0');
     const aegis_file_meta_t *meta = conflict
         ? &response.conflict_file : &response.committed_file;
+    AEGIS_LOG_INFO("RPC RX [client=%s req=%llu] OP_UPLOAD_RESULT status=%s file='%s' v%lld",
+                   ctx->client_id, (unsigned long long)request_id,
+                   conflict ? "CONFLICT" :
+                   (response.status == OP_STATUS_DEDUP ? "DEDUP" : "COMMITTED"),
+                   meta->name, (long long)meta->version);
     if (strcmp(upload.expected_sha256, meta->sha256) == 0) {
         rc = cache_put_local(ctx, meta, path);
     } else {

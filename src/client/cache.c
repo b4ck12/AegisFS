@@ -756,6 +756,10 @@ static int download_via_rpc(client_ctx_t *ctx, const char *name, const char *des
     }
 
     rc = copy_file_atomic(tmp_path, ctx->tmp_dir, dest_path, NULL, actual_sha);
+    if (rc == AEGIS_OK) {
+        AEGIS_LOG_INFO("RPC TX OP_DOWNLOAD_FILE file='%s' -> OP_DOWNLOAD_META v%lld bytes=%lld",
+                       meta.name, (long long)meta.version, (long long)meta.size_bytes);
+    }
 
 cleanup:
     free(payload);
@@ -815,6 +819,8 @@ int cache_read_file(client_ctx_t *ctx, const char *name, const char *dest_path,
                     if (used_cache_out != NULL) {
                         *used_cache_out = true;
                     }
+                    AEGIS_LOG_INFO("CACHE_HIT (0 RPC) file='%s' v%lld",
+                                   entry.name, (long long)entry.version);
                     return AEGIS_OK;
                 }
             } else {

@@ -182,6 +182,8 @@ int state_handle_event_push(client_ctx_t *ctx, const rpc_event_push_t *wire_ev) 
     client_event_from_wire(wire_ev, &ev);
     if (ev.event_type == (uint8_t)EVENT_FILE_UPDATED ||
         ev.event_type == (uint8_t)EVENT_FILE_CONFLICT) {
+        AEGIS_LOG_INFO("RPC RX OP_EVENT_PUSH type=%u file='%s' v%lld -> cache INVALIDATED",
+                       (unsigned)ev.event_type, ev.file.name, (long long)ev.file.version);
         if (ev.file.file_id[0] != '\0') {
             return cache_invalidate_by_id(ctx, ev.file.file_id, ev.file.version);
         }
@@ -318,6 +320,8 @@ void *state_watch_thread(void *arg) {
             payload = NULL;
             if (rc != AEGIS_OK || hdr.status_code != AEGIS_OK) {
                 rc = ERR_UNAVAILABLE_OFFLINE;
+            } else {
+                AEGIS_LOG_INFO("RPC TX [client=%s] OP_WATCH_EVENTS subscribed", ctx->client_id);
             }
         }
 

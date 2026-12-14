@@ -456,6 +456,8 @@ int repl_put_node(coord_ctx_t *ctx, const aegis_node_info_t *node, const char *k
     if (conn.fd >= 0) {
         net_conn_close(&conn);
     }
+    AEGIS_LOG_INFO("RPC TX [node=%s:%u req=2] OP_PUT_FILE_START key=%s size=%lld -> rc=%d",
+                   node->node_id, (unsigned)node->port, key, (long long)st.st_size, rc);
     return rc;
 }
 
@@ -729,6 +731,9 @@ int repl_fetch_verified(coord_ctx_t *ctx, const char *id, int64_t version, const
             corrupt[i] = true;
             rc = ERR_SHA256_MISMATCH;
         }
+        AEGIS_LOG_INFO("RPC TX [node=%s:%u req=2] OP_GET_FILE key=%s -> rc=%d",
+                       replicas[i].node_id, (unsigned)replicas[i].port,
+                       replicas[i].storage_key, rc);
         if (rc == AEGIS_OK) {
             break;
         }

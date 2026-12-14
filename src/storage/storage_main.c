@@ -157,6 +157,8 @@ static void serve(void *arg) {
             rc = disk_receive_object(&conn, root, put.storage_key,
                                      (int64_t)aegis_ntohll((uint64_t)put.total_size),
                                      put.expected_sha256, hash);
+            AEGIS_LOG_INFO("RPC RX [storage=%s req=%llu] OP_PUT_FILE_START key=%s -> rc=%d",
+                           node, (unsigned long long)h.request_id, put.storage_key, rc);
         }
     } else if (h.payload_len == sizeof(rpc_storage_key_req_t) && p != NULL) {
         rpc_storage_key_req_t req;
@@ -166,12 +168,16 @@ static void serve(void *arg) {
             if (h.msg_type == OP_GET_FILE) {
                 if (object_path(req.storage_key, path) == AEGIS_OK) {
                     rc = net_send_file_stream(&conn, path, hash);
+                    AEGIS_LOG_INFO("RPC RX [storage=%s req=%llu] OP_GET_FILE key=%s -> rc=%d",
+                                   node, (unsigned long long)h.request_id, req.storage_key, rc);
                     if (rc == AEGIS_OK) {
                         goto cleanup;
                     }
                 }
             } else if (h.msg_type == OP_DELETE_FILE) {
                 rc = disk_delete_object(root, req.storage_key);
+                AEGIS_LOG_INFO("RPC RX [storage=%s req=%llu] OP_DELETE_FILE key=%s -> rc=%d",
+                               node, (unsigned long long)h.request_id, req.storage_key, rc);
             }
         }
     }

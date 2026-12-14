@@ -68,3 +68,15 @@ This document details how **AegisFS 2.0** implements **Andrew File System (AFS)*
   - Coordinator is a single control-plane node backed by SQLite WAL (Raft multi-Coordinator HA is Future Work).
   - Losing both replicas of an `RF = 2` file simultaneously prevents recovery.
   - Multi-container testing on 1 EC2 VM proves *process* fault tolerance; multi-EC2 proves *machine* fault tolerance.
+
+---
+
+## 5. Why Every Network Connection in the Architecture Exists
+
+| Connection Link | Port & Protocol | Why It Exists (Design Rationale) | What Happens If You Remove It? |
+| :--- | :--- | :--- | :--- |
+| **`aegis-client` ↔ `aegis-coordinator`** | `:9000` Custom **32B Binary TCP RPC** (`TLSv1.2+` + Token) | Handles file uploads/downloads (64 KiB streaming), metadata checks, 3s `OP_PING` liveness probes, and `OP_WATCH_EVENTS` callback pushes with exact framing and CRC32 checks. | Clients could not discover file updates, upload/download files, or detect Coordinator reachability. |
+| **`aegis-coordinator` ↔ `aegis-storage` (×3)** | `:9101–9103` **Binary TCP RPC** (`PUT`/`GET`/`DELETE`) | Isolates raw file bytes onto 3 independent disks so Coordinator only manages small SQLite metadata while enforcing `RF = 2`, SHA-256 verification, and failover behind the scenes. | Coordinator disk would become a single bottleneck and lose all data if that single disk failed. |
+| **`aegis-storage` → `aegis-coordinator`** | `:9000` `OP_STORAGE_HB` every **3 seconds** | Lets Coordinator detect node crashes (`10,000 ms` timeout), check free space, reconcile wiped disks on rejoin, and safely prune obsolete replicas. | Coordinator would not know which Storage Nodes are alive and could never self-heal `RF = 2`. |
+| **`ui_http.c` (`:8081`) ↔ Browser** | Localhost **HTTP/1.1 + JSON** (`/local/*` + static HTML/JS/CSS) | Lives inside `aegis-client` on the user's own laptop (no external CDNs) so users can still read cached files and queue edits offline when Wi-Fi/Coordinator is unreachable. | Cutting the network to Coordinator would also kill the user's UI, making 5-minute offline operation impossible in the browser. |
+| **Browser → `api_status.c` (`:8080`)** | Read-only **HTTP/HTTPS JSON** (`/api/status`, `/api/files`, `/api/nodes`, `/api/events`) | Opens `coordinator.db` with `SQLITE_OPEN_READONLY` + reads `callbacks.c` ring buffer so the Web UI displays live cluster topology and `RF = 2` placement without locking RPC writers. | Cluster monitoring would require polling over binary RPC or risk stalling live Coordinator transactions. |
