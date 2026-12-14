@@ -102,3 +102,14 @@ flowchart LR
 5. [Person 5 — Venus Offline Queue, Reconnect Sync & CLI](./tasks/person-5-offline-sync.md)
 6. [Person 6 — Storage Nodes, RF=2 Replication & Self-Healing](./tasks/person-6-storage-healing.md)
 7. [Person 7 — Web Dashboard, Docker Chaos Lab, AWS & QA Lead](./tasks/person-7-ui-cloud-qa.md)
+
+---
+
+## 5. Development Sprints Summary (How the Project Evolved Over 4 Sprints / 5 Days)
+
+| Sprint | Timeline | Focus & Scope | Key Requirements Unlocked |
+| :--- | :--- | :--- | :--- |
+| **Sprint 1 — Contracts & Core Libraries** | Day 1 | Freeze `include/aegis_*.h` & `Makefile`; build `libaegis_common.a` (32B RPC codec, SHA-256/CRC32, TCP/TLS timeouts, threadpool), SQLite WAL schemas (`coord_db.c`, `cache.c`, `offline_queue.c`), atomic Storage `disk.c`, static Web UI skeleton. | RPC protocol foundation, data integrity, crash-safe persistence. |
+| **Sprint 2 — Vice/Venus RPC & 2-Client Sharing** | Day 2 – Day 3 AM | Wire `coord_service.c`, `storage_main.c`, `replication.c` (`RF=2`), `client_main.c`, `ui_http.c`, `api_status.c`. End-to-end upload, download, whole-file caching, and live Web UI polling. | Topic 6 reqs #1 & #2 (2+ clients upload/download over RPC) + AFS Vice/Venus & whole-file cache. |
+| **Sprint 3 — Offline 300s, Callbacks & Conflict Safety** | Day 3 PM – Day 4 AM | Real 3s `OP_PING` detection (`state.c`), FIFO replay (`syncer.c`) + follow-up rebase, transactional `base_version` conflict copies (`coord_db.c`), AFS `OP_WATCH_EVENTS` callbacks (`callbacks.c`), and `RF=2` self-healing (`repair.c`). | Topic 6 req #3 (5-min offline & reconnect), AFS callback breaks, and High-Availability failover/repair. |
+| **Sprint 4 — Chaos E2E, AWS EC2, ASan & Hardening** | Day 4 PM – Day 5 | Automated 5-scenario Docker Chaos script (`run_e2e.sh`), AWS EC2 TLS deployment (`deploy/aws/`), offline pending preview/edit + Conflict Resolve UI + TLS blocking timeout/keepalive fixes, ASan/UBSan verification across all 7 unit suites. | Full integration proof, zero memory leaks, and live defense readiness. |

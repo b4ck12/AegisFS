@@ -90,7 +90,7 @@ AegisFS/
 │   ├── docker-compose.yml              # [P7] 1 Coordinator + 3 Storage Nodes (3 volumes) + Client A + Client B
 │   └── aws/                            # [P7] ec2-setup.sh, gen-tls.sh, vpc-security-groups.md
 └── tests/
-    ├── unit/                           # [P1..P6] 6 C unit test binaries (test_common, test_coord_db, test_callbacks, test_cache, test_sync, test_storage_repair)
+    ├── unit/                           # [P1..P7] 7 C unit test binaries (test_common, test_coord_db, test_callbacks, test_cache, test_sync, test_storage_repair, test_ui_http)
     └── e2e/                            # [P7] run_e2e.sh automating Scenarios 1-5 in Docker
 ```
 
@@ -178,5 +178,29 @@ CREATE TABLE IF NOT EXISTS pending_ops (
   - `tmp/<uuid>.tmp` — staging path (`write -> fsync -> SHA-256 verify -> rename`).
 - **Client Disk (`<AEGIS_DATA_DIR>/`):**
   - `cache/<file_id>` — whole-file local cache copy.
-  - `pending/<operation_id>` — durable staged upload/edit created while `OFFLINE`.
   - `local.db` — SQLite3 cache index and persistent operation queue.
+
+---
+
+## 5. Web Dashboard Screens & Component Blocks (`src/ui/web/`)
+
+The zero-CDN localhost UI (`http://localhost:8081`) is organized into a persistent control shell + **3 functional screens** (plus two action modals):
+
+1. **Left Rail (Sidebar) & Top Bar:**
+   - **Venus Agent Telemetry Card:** `client_id`, `coordinator:9000` target, real `ONLINE` / `OFFLINE` / `CHECKING` badge, and a live 24-bar `OP_PING HEARTBEAT` history strip (driven by `/local/status`).
+   - **Tab Switcher (`1/2/3` / URL hash `#files`, `#sync`, `#cluster`):** Switches between the 3 core screens.
+   - **Coordinator API Popover (`Coordinator Telemetry`):** Sets HTTP/HTTPS telemetry URL and Bearer Token (`sessionStorage`).
+   - **Top Bar Controls:** Global filter (`/`), `Live 2s` / `Paused` auto-poller toggle, manual `Refresh` (`R`), `Light`/`Dark` theme toggle, and `Upload File` (`U`).
+2. **Screen 1 — `Files & Cache` (`#panel-files`):**
+   - **KPI Ribbon (4 cards):** Total cached files/bytes, `VALID CACHE` (0-RPC local reads), `STALE / INVALIDATED`, and `SHARED NAMESPACE` file count.
+   - **Local Venus Cache Table:** Files cached/pending locally on disk (`File Name`, `Ver`, `Size`, `Cache State`, `SHA-256`, `Updated`, `Open` / `Download` / `Edit` / `Origin` actions). Works 100% offline.
+   - **Shared Cluster Namespace Table:** Authoritative cluster files from `/api/files` (`Health`, `Replicas RF=2`, `Local Sync` comparison, `Get` / `Origin` / `Edit`).
+3. **Screen 2 — `Sync Center` (`#panel-sync`):**
+   - **KPI Ribbon (4 cards):** `CONNECTION STATE`, `PENDING / IN-FLIGHT` count (survives restarts), `COMMITTED (SYNCED)` count, and `CONFLICTS PRESERVED` count.
+   - **Conflict Preservation Inspector (`#conflict-callout`):** Surfaces optimistic conflicts (`.conflict-<client>-<ts>`) with side-by-side `Resolve Conflict` modal (`Keep Server Version`, `Keep My Version`, `Save Merged`).
+   - **Offline Operation Queue (`pending_ops`) Table:** FIFO log of `UPLOAD`/`UPDATE` operations, `Base` version, `Sync State`, and conflict/resolution notes; allows opening and editing queued pending files even while offline.
+4. **Screen 3 — `Cluster & Replicas` (`#panel-cluster`):**
+   - **KPI Ribbon (4 cards):** `COORDINATOR (VICE)`, `STORAGE TIER` (`alive / total`), `REPLICATED FILES`, and `DEGRADED FILES`.
+   - **Live Cluster Topology (`#topology-svg`):** Interactive SVG graph connecting Venus clients → Vice Coordinator → 3 Storage Nodes (clickable to filter replicas).
+   - **RF=2 Replica Placement Matrix:** Shows per-file `R` / `-` assignment across `s1`, `s2`, `s3` and `RF` count.
+   - **Storage Nodes Grid & 200-Event Audit Stream:** Live 3s node heartbeat stats (`ONLINE`/`OFFLINE`, free space, `last_seen`) + Coordinator `/api/events` stream of commits, callbacks, conflicts, and `RF=2` repairs.

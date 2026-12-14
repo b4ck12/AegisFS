@@ -192,11 +192,25 @@ static void *cb_writer_main(void *arg) {
         subscriber->queue_size--;
         (void)pthread_mutex_unlock(&subscriber->queue_mutex);
 
-        rc = net_send_frame(&subscriber->conn, frame->opcode, frame->request_id,
-                            frame->status,
-                            frame->payload_len ? &frame->payload : NULL,
-                            frame->payload_len);
-        free(frame);
+        {
+            uint8_t ev_type = frame->payload.event_type;
+            char ev_name[AEGIS_MAX_NAME];
+            int64_t ev_ver = (int64_t)aegis_ntohll((uint64_t)frame->payload.file.version);
+            uint64_t req_id = frame->request_id;
+            size_t plen = frame->payload_len;
+            snprintf(ev_name, sizeof(ev_name), "%s", frame->payload.file.name);
+
+            rc = net_send_frame(&subscriber->conn, frame->opcode, frame->request_id,
+                                frame->status,
+                                frame->payload_len ? &frame->payload : NULL,
+                                frame->payload_len);
+            free(frame);
+            if (rc == AEGIS_OK && plen > 0u) {
+                AEGIS_LOG_INFO("RPC TX [peer=%s req=%llu] OP_EVENT_PUSH type=%u file='%s' v%lld",
+                               subscriber->client_id, (unsigned long long)req_id,
+                               (unsigned)ev_type, ev_name, (long long)ev_ver);
+            }
+        }
         if (rc != AEGIS_OK) {
             cb_mark_disconnected(subscriber);
             if (pthread_mutex_lock(&subscriber->queue_mutex) == 0) {
